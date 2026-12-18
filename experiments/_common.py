@@ -1,0 +1,185 @@
+"""实验脚本公共工具：事件加载 / 场景构建 / 数据准备 / HPO 基线。"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from config import settings
+from src.acrm.types import ScenarioConfig, DriftTrigger
+from src.acrm.data import loader, feature_engineering, leakage
+
+# HPO 搜索空间（optuna 未安装，用确定性网格替代；语义意图 -> solver 超参映射）
+HPO_STRATEGIES = ["base", "generalization", "high_regularization", "more_capacity"]
+
+
+def load_events() -> list:
+    """取 DRIFT_EVENTS（settings）；为空时回退 docs/events.json。"""
+    if settings.DRIFT_EVENTS:
+        return list(settings.DRIFT_EVENTS)
+    p = settings.PROJECT_ROOT / "docs" / "events.json"
+    if p.exists():
+        return json.loads(p.read_text(encoding="utf-8"))
+    return []
+
+
+def find_event(events, scenario_id=None):
+    if not events:
+        raise SystemExit("无可用事件：请先运行 python -m experiments.drift_analysis")
+    if scenario_id:
+        for e in events:
+            if e.get("event_id") == scenario_id:
+                return e
+        raise SystemExit(f"未找到场景 {scenario_id}，可用：{[e['event_id'] for e in events]}")
+    return events[0]
+
+
+def build_scenario(event, tmax=None, best_of_n=None, **overrides) -> ScenarioConfig:
+    profile = dict(settings.SCENARIO_PROFILES.get(event.get("event_id"), {}) or {})
+    cfg = ScenarioConfig(
+        scenario_id=event.get("event_id", "event"),
+        psi_threshold=profile.get("psi_threshold", settings.PSI_THRESHOLD),
+        feature_psi_threshold=profile.get("feature_psi_threshold", settings.FEATURE_PSI_THRESHOLD),
+        max_obs_window_days=profile.get("max_obs_window_days", settings.MAX_OBS_WINDOW_DAYS),
+        min_sample_per_segment=profile.get("min_sample_per_segment", settings.MIN_SAMPLE_PER_SEGMENT),
+        delta_trigger=profile.get("delta_trigger", settings.KS_DECAY_DELTA),
+        tmax=int(tmax if tmax is not None else profile.get("tmax", settings.TMAX)),
+        target_ks_recovery_min=profile.get("target_ks_recovery_min", settings.TARGET_KS_RECOVERY_MIN),
+        best_of_n=int(best_of_n if best_of_n is not None else profile.get("best_of_n", settings.BEST_OF_N)),
+        align_weights=tuple(profile.get("align_weights", settings.ALIGN_WEIGHTS)),
+        iv_weak_threshold=profile.get("iv_weak_threshold", settings.IV_WEAK_THRESHOLD),
+    )
+    cfg.use_rules = True
+    cfg.use_retrieval = True
+    cfg.use_alignment = True
+    for k, v in overrides.items():
+        setattr(cfg, k, v)
+    return cfg
+
+
+def build_trigger(event) -> DriftTrigger:
+    return DriftTrigger(
+        ks_base=float(event.get("ks_base", 0.0)),
+        ks_trigger=float(event.get("ks_trigger", 0.0)),
+        delta=float(event.get("delta", 0.0)),
+        psi_trigger=float(event.get("psi_trigger", 0.0)),
+        date=str(event.get("date", "")),
+    )
+
+
+def prepare_data(event, train_subset=None, oot_subset=None, seed=42):
+    """加载 + Phase0 特征扩张，按事件窗口切分并（可选）分层子集。
+
+    返回 (frame, feature_cols, train_window, oot_window)。frame 为 catalog 后的
+    训练∪OOT 样本（含 issue_d / y / 特征），供 Orchestrator 复用以保证四档同切分。
+    """
+    train_window = (event["train_start"], event["train_end"])
+    oot_window = (event["oot_start"], event["oot_end"])
+
+    # 加载完整缓存帧（秒级）→ 内存过滤到事件时间范围 → 再特征扩张
+    full = loader.get_modeling_frame()
+    s_ts = pd.to_datetime(train_window[0])
+    e_ts = pd.to_datetime(oot_window[1])
+    raw = full[(full["issue_d"] >= s_ts) & (full["issue_d"] <= e_ts)
+               | full["issue_d"].isna()].reset_index(drop=True)
+    del full
+    catalog, feature_cols = feature_engineering.build_catalog(raw)
+    del raw
+
+    from src.acrm.data.drift import filter_window
+    tr = filter_window(catalog, *train_window)
+    oot = filter_window(catalog, *oot_window)
+
+    if train_subset and train_subset < len(tr):
+        tr = _stratified_sample(tr, train_subset, seed)
+    if oot_subset and oot_subset < len(oot):
+        oot = _stratified_sample(oot, oot_subset, seed) if oot_subset < len(oot) else oot
+
+    frame = pd.concat([tr, oot], ignore_index=True)
+    return frame, feature_cols, train_window, oot_window
+
+
+def _stratified_sample(df, n, seed=42):
+    if len(df) <= n:
+        return df.reset_index(drop=True)
+    good = df[df["y"] == 0]
+    bad = df[df["y"] == 1]
+    rate = float((df["y"] == 1).mean())
+    nb = min(int(round(n * rate)), len(bad))
+    ng = min(n - nb, len(good))
+    nb = n - ng
+    g = good.sample(n=ng, random_state=seed) if ng < len(good) else good
+    b = bad.sample(n=nb, random_state=seed) if nb < len(bad) else bad
+    return pd.concat([g, b]).sample(frac=1.0, random_state=seed).reset_index(drop=True)
+
+
+def run_hpo_only(train_df, oot_df, feature_cols, seed=42):
+    """HPO-Only 档：固定 stale cohort + 原始特征，仅确定性网格超参搜索。
+
+    注：本机未装 optuna，用之的是确定性网格（语义意图 -> solver 超参映射），
+    等价地位的超参优化替代，已在开发说明标注。
+    """
+    from src.acrm.models import lgbm
+    from src.acrm.agents.model_eval import compute_metrics
+
+    valid_df = None
+    if len(train_df) >= 50:
+        valid_df = train_df.sample(frac=0.2, random_state=seed)
+
+    best_report = None
+    best_ks = -np.inf
+    best_strategy = "base"
+    for strategy in HPO_STRATEGIES:
+        model, _ = lgbm.train(train_df, feature_cols, "y", valid_df=valid_df, strategy=strategy)
+        report = compute_metrics(model, train_df, oot_df, feature_cols)
+        if valid_df is not None:
+            report.sample_sizes["valid"] = len(valid_df)
+        if report.ks_oot > best_ks:
+            best_ks = report.ks_oot
+            best_report = report
+            best_strategy = strategy
+
+    return {
+        "name": "hpo_only",
+        "rounds": 1,
+        "ks_train": best_report.ks_train,
+        "ks_oot": best_report.ks_oot,
+        "psi_oot": best_report.psi_oot,
+        "gap": best_report.gap,
+        "strategy": best_strategy,
+        "report": best_report,
+    }
+
+
+def run_orchestrator(event, scenario, trigger, frame, feature_cols,
+                     train_window, oot_window) -> dict:
+    """跑一档 orchestrator，返回报告摘要 dict。"""
+    from src.acrm.orchestrator import Orchestrator
+
+    orch = Orchestrator(
+        scenario=scenario, trigger=trigger,
+        frame=frame, catalog_features=feature_cols,
+        train_window=train_window, oot_window=oot_window,
+        subset_size=None,  # frame 已按需切分/子集
+    )
+    traj = orch.run()
+    report = orch.best_report
+
+    return {
+        "name": scenario.scenario_id,
+        "rounds": len(traj.steps),
+        "result": traj.result.value,
+        "ks_train": None if report is None else report.ks_train,
+        "ks_oot": None if report is None else report.ks_oot,
+        "psi_oot": None if report is None else report.psi_oot,
+        "gap": None if report is None else report.gap,
+        # BUG-2：带上 orchestrator 实际重校准后的触发点，供报告层统一「KS 恢复」口径。
+        "trigger_ks": None if orch.trigger is None else orch.trigger.ks_trigger,
+        "trigger_ks_base": None if orch.trigger is None else orch.trigger.ks_base,
+        "report": report,
+    }

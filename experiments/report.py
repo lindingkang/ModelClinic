@@ -1,0 +1,83 @@
+"""消融报告（对齐论文 Table 3 字段，FR-23）。
+
+输出每档 {Rounds, KS, PSI, Gap} + 相对 HPO-Only 锚点的 {∆KS, ∆PSI, ∆Gap}；
+显式标注 Alignment = no-DPO surrogate（ADR-5）。
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from config import settings
+
+DEFAULT_KEYS = ["hpo_only", "rules_only", "rules_retrieval", "full"]
+
+
+def _delta(val, anchor, psign=+1):
+    if val is None or anchor is None:
+        return None
+    return psign * (val - anchor)
+
+
+def render(rows) -> str:
+    """rows: list[dict]，每项含 name/rounds/ks_oot/psi_oot/gap（可缺省）。"""
+    by_name = {r["name"]: r for r in rows}
+    anchor = by_name.get("hpo_only")
+
+    def g(row, key):
+        return row.get(key)
+
+    lines = [
+        "# 消融报告（对齐论文 Table 3）",
+        "",
+        "> Alignment Stream 显式标注为 **no-DPO surrogate**（ADR-5），本复现未宣称复现 DPO 对齐。",
+        "",
+        "| 配置 | Rounds | KS | PSI | Gap | ∆KS | ∆PSI | ∆Gap |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    order = [k for k in DEFAULT_KEYS if k in by_name]
+    for name in order:
+        r = by_name[name]
+        ks = r.get("ks_oot")
+        psi = r.get("psi_oot")
+        gap = r.get("gap")
+        rounds = r.get("rounds")
+        dks = _delta(ks, g(anchor, "ks_oot")) if anchor else None
+        dpsi = _delta(psi, g(anchor, "psi_oot")) if anchor else None
+        dgap = _delta(gap, g(anchor, "gap")) if anchor else None
+
+        ks_s = "—" if ks is None else f"{ks:.3f}"
+        psi_s = "—" if psi is None else f"{psi:.3f}"
+        gap_s = "—" if gap is None else f"{gap:.3f}"
+        rounds_s = "—" if rounds is None else str(rounds)
+        dks_s = "—" if dks is None else f"{dks:+.3f}"
+        dpsi_s = "—" if dpsi is None else f"{dpsi:+.3f}"
+        dgap_s = "—" if dgap is None else f"{dgap:+.3f}"
+        lines.append(f"| {name} | {rounds_s} | {ks_s} | {psi_s} | {gap_s} | "
+                     f"{dks_s} | {dpsi_s} | {dgap_s} |")
+
+    lines += [
+        "",
+        "说明：",
+        "- `KS/PSI/Gap` 为 OOT 口径（KS=KS_oot，PSI=PSI_oot，Gap=|KS_train-KS_oot|）。",
+        "- 相对锚点 = HPO-Only（ADR-3）；四档统一固定时序切分与子集（ADR-4）。",
+        "- 方向性判定（AC-2）：HPO-Only 稳性最差；Rules 恢复合规但更慢；+Retrieval 提速；"
+        "Full 稳定且不失 KS。若未达论文幅度，如实记录差异与原因。",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    p = settings.PROJECT_ROOT / "docs" / "ablation_results.json"
+    if not p.exists():
+        print("未找到 docs/ablation_results.json，请先运行 python -m experiments.run_ablation")
+        return
+    rows = json.loads(p.read_text(encoding="utf-8"))["rows"]
+    print(render(rows))
+
+
+if __name__ == "__main__":
+    main()

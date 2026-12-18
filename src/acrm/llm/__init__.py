@@ -1,0 +1,1 @@
+"""LLM 接入：OpenAI 兼容客户端（requests 直连）+ prompt 模板。"""

@@ -1,0 +1,110 @@
+"""全局配置：API 密钥、模型、路径、超参。
+
+- 密钥从环境变量读（/root/.env 或本项目 .env，用 python-dotenv 加载）。
+- 数据路径、模型默认值等也集中在这里，后续 RSI / GRUARD 阈值逐步加入。
+"""
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# 项目根目录 = 本项目 config/ 的上一级
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# 先加载项目内 .env（若存在），再加载 /root/.env（后者不覆盖已有值）
+load_dotenv(PROJECT_ROOT / ".env", override=False)
+load_dotenv("/root/.env", override=False)
+
+
+# ---------- 大模型 API ----------
+LLM_BASE_URL = os.getenv("LLM_API_BASE_URL", "https://api.scnet.cn/api/llm/v1")
+LLM_API_KEY = os.getenv("LLM_API_KEY", "")
+LLM_MODEL = os.getenv("LLM_API_MODEL", "GLM-5.3-Flash")
+
+# 备用模型：DeepSeek-V4.1-Flash-1017-Event（额度用完 GLM 后切换）
+LLM_DS_BASE_URL = os.getenv("LLM_DS_BASE_URL", LLM_BASE_URL)
+LLM_DS_API_KEY = os.getenv("LLM_DS_API_KEY", "")
+LLM_DS_MODEL = os.getenv("LLM_DS_MODEL", "DeepSeek-V4.1-Flash-1017-Event")
+
+# 推理模型（GLM-5.3-Flash 会先吐 reasoning_content），必须给足 token 预算
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "4096"))
+LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.0"))
+LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "180"))
+
+
+# ---------- 数据 ----------
+DATA_DIR = PROJECT_ROOT / "data"
+RAW_DIR = DATA_DIR / "raw"
+PROCESSED_DIR = DATA_DIR / "processed"
+
+# Home Credit 原始文件（下载后落到这里）
+HOME_CREDIT_FILES = {
+    "application_train": "application_train.csv",
+    "application_test": "application_test.csv",
+}
+
+# 评估子集规模（LLM 逐条决策只跑这个量级，控制 token 成本）
+EVAL_SUBSET_SIZE = 2000
+
+
+# ---------- 模型默认行为 ----------
+SEED = 42
+
+
+# ==========================================================================
+# 以下为 ACRM 复现项目追加配置（对应 TRD §5 配置项表）
+# ==========================================================================
+
+# ---------- 路径 ----------
+LOGS_DIR = PROJECT_ROOT / "logs"
+RAW_DATA_FILE = RAW_DIR / "accepted_2007_to_2018Q4.csv.gz"
+MEMORY_INDEX_PATH = LOGS_DIR / "memory_index.npz"
+
+
+# ---------- LLM 追加 ----------
+LLM_RETRY = int(os.getenv("LLM_RETRY", "3"))          # 重试次数
+EMBED_MODEL = os.getenv("EMBED_MODEL", "Qwen3-Embedding-8B")  # ADR-6：默认不用
+
+# ---------- 检索流（Retrieval，FR-9）----------
+RETRIEVAL_TOP_K = int(os.getenv("RETRIEVAL_TOP_K", "3"))
+RETRIEVAL_SIM_FLOOR = float(os.getenv("RETRIEVAL_SIM_FLOOR", "0.60"))  # 弱匹配阈值
+
+# ---------- 对齐流（Alignment，no-DPO surrogate，FR-10/FR-11，ADR-5）----------
+BEST_OF_N = int(os.getenv("BEST_OF_N", "3"))          # best-of-N 候选数
+ALIGN_WEIGHTS = (1.0, 2.0, 1.5)                       # (α, β, γ)：稳定性>泛化>原始性能
+
+# ---------- Stream Fusion（FR-12）----------
+REPROMPT_MAX = int(os.getenv("REPROMPT_MAX", "2"))    # re-prompt 上限
+
+# ---------- Rule Stream / 场景（FR-7 / TRD §3.2 ScenarioConfig）----------
+KS_DECAY_DELTA = float(os.getenv("KS_DECAY_DELTA", "0.03"))   # 刷新触发阈值（ADR-1）
+TMAX = int(os.getenv("TMAX", "10"))                   # 主循环最大轮数
+PSI_THRESHOLD = float(os.getenv("PSI_THRESHOLD", "0.10"))     # 模型级(部署)PSI 硬阈值
+# ADR-9：特征级 PSI 阈值与模型级分离。Lending Club 的利率(int_rate)随宏观漂移约 0.16，
+# 而模型打分 PSI 仅 0.014（稳定），故特征级阈值放宽到 0.20，避免误删强预测特征。
+FEATURE_PSI_THRESHOLD = float(os.getenv("FEATURE_PSI_THRESHOLD", "0.20"))
+# ADR-7：Lending Club 贷款数据的「观察窗口」= 训练集覆盖的放款时间跨度（天）。
+# 论文的 90 天上限针对高频交易日数据；LC 贷款天然切 1~4 年，故放宽到 1460 天。
+# PSI<0.10 仍为最核心硬约束。MAX_OBS_WINDOW_DAYS 仅作「窗口上限」判定，可被 per-scenario 覆盖。
+MAX_OBS_WINDOW_DAYS = int(os.getenv("MAX_OBS_WINDOW_DAYS", "1460"))  # 观察窗口上限（ADR-7）
+MIN_SAMPLE_PER_SEGMENT = int(os.getenv("MIN_SAMPLE_PER_SEGMENT", "200"))  # 最小分段样本
+IV_WEAK_THRESHOLD = float(os.getenv("IV_WEAK_THRESHOLD", "0.02"))  # 弱 IV 剔除阈值
+# BUG-3：目标恢复门限（target_ks_recovery_min）支持 env/config 配置。
+TARGET_KS_RECOVERY_MIN = float(os.getenv("TARGET_KS_RECOVERY_MIN", "0.0"))
+
+# per-scenario 覆盖（FR-7 / 论文 Appendix D 可配置护栏）
+SCENARIO_PROFILES: dict = {}
+
+# 固化的事件切分集（ADR-1，由 experiments/drift_analysis.py 写回）
+DRIFT_EVENTS: list = []
+
+# 特征扩张目标列数范围（FR-19，仅为目标，不足时如实报告）
+N_FEATURES_TARGET_RANGE = (200, 400)
+
+
+def assert_configured() -> None:
+    """启动时校验 API 密钥已配置，避免跑到一半才发现没 key。"""
+    if not LLM_API_KEY:
+        raise RuntimeError(
+            "LLM_API_KEY 未配置：请在 /root/.env 或项目 .env 中设置 LLM_API_KEY"
+        )

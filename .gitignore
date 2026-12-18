@@ -1,0 +1,32 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# ---- 数据（体积大、可从 Kaggle 下载/脚本重建；不入库）----
+/data/
+*.parquet
+*.csv
+*.csv.gz
+*.gz
+*.npz
+
+# ---- 运行产物 ----
+/logs/
+*.log
+
+# ---- 密钥 ----
+.env
+*.env
+!.env.example
+
+# ---- 参考文献（不入库）----
+/参考文献/
+
+# ---- 个人教学/学习材料（不入库）----
+/教学比较/
+/教学笔记/
+
+# ---- 系统 ----
+.DS_Store

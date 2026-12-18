@@ -1,0 +1,41 @@
+{
+  "event": "mild_stable_0",
+  "rows": [
+    {
+      "name": "hpo_only",
+      "rounds": 1,
+      "ks_train": 0.5840787334134384,
+      "ks_oot": 0.311590088921722,
+      "psi_oot": 0.009272925601396682,
+      "gap": 0.2724886444917164,
+      "strategy": "generalization"
+    },
+    {
+      "name": "rules_only",
+      "rounds": 3,
+      "result": "TMAX_EXCEEDED",
+      "ks_train": 0.6689028696835493,
+      "ks_oot": 0.3058061921122158,
+      "psi_oot": 0.012920689424761413,
+      "gap": 0.36309667757133346
+    },
+    {
+      "name": "rules_retrieval",
+      "rounds": 1,
+      "result": "CONVERGED",
+      "ks_train": 0.48662121514565143,
+      "ks_oot": 0.3113587330493419,
+      "psi_oot": 0.009430300012667373,
+      "gap": 0.1752624820963095
+    },
+    {
+      "name": "full",
+      "rounds": 3,
+      "result": "TMAX_EXCEEDED",
+      "ks_train": 0.4391974427236056,
+      "ks_oot": 0.25074349448571615,
+      "psi_oot": 0.014646373908256669,
+      "gap": 0.18845394823788947
+    }
+  ]
+}

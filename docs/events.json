@@ -1,0 +1,41 @@
+[
+  {
+    "event_id": "structural_0",
+    "scenario_type": "structural",
+    "train_start": "2012-01-01",
+    "train_end": "2013-12-31",
+    "oot_start": "2014-01-01",
+    "oot_end": "2015-12-31",
+    "date": "2014-01-01",
+    "ks_base": 0.5009,
+    "ks_trigger": 0.3144,
+    "delta": 0.1864,
+    "psi_trigger": 0.0563
+  },
+  {
+    "event_id": "behavioral_0",
+    "scenario_type": "behavioral",
+    "train_start": "2014-01-01",
+    "train_end": "2015-12-31",
+    "oot_start": "2016-01-01",
+    "oot_end": "2017-06-30",
+    "date": "2016-01-01",
+    "ks_base": 0.3942,
+    "ks_trigger": 0.3064,
+    "delta": 0.0878,
+    "psi_trigger": 0.0202
+  },
+  {
+    "event_id": "mild_stable_0",
+    "scenario_type": "mild_stable",
+    "train_start": "2013-01-01",
+    "train_end": "2014-12-31",
+    "oot_start": "2015-01-01",
+    "oot_end": "2016-12-31",
+    "date": "2015-01-01",
+    "ks_base": 0.3911,
+    "ks_trigger": 0.3199,
+    "delta": 0.0712,
+    "psi_trigger": 0.0381
+  }
+]
