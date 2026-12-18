@@ -59,15 +59,19 @@ class DataSelectAgent(Specialist):
         pool_df = context["pool_df"]
         cutoff = context["cutoff"]
 
-        # 若 orchestrator 已在 config 里给出 spec，直接沿用（省一次 LLM 调用，保持一致性）
+        # 兼容：若 config 显式给出 spec（回放/单测），作为 hint 采用；
+        # 生产流程（HR-2）由本专家依据 typed input（漂移诊断 + 业务约束）自行决定产物。
         config = context.get("config", {}) or {}
+        drift_signal = context.get("drift_signal")
+        business_constraints = context.get("business_constraints")
         if any(k in config for k in ("obs_window", "perf_window", "cohort_filter")):
             data = config
         else:
             try:
                 raw = self._llm().chat([
                     {"role": "system", "content": prompts.data_select_system(cfg)},
-                    {"role": "user", "content": prompts.data_select_user(state)},
+                    {"role": "user",
+                     "content": prompts.data_select_user(state, drift_signal, business_constraints)},
                 ])
                 data = extract_json(raw) if raw else None
             except Exception:

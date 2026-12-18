@@ -34,6 +34,7 @@ class RuleType(str, enum.Enum):
     OBS_WINDOW = "OBS_WINDOW"
     LEAKAGE = "LEAKAGE"
     MIN_SAMPLE = "MIN_SAMPLE"
+    MODEL_PSI = "MODEL_PSI"        # HR-8：模型级(部署)PSI 硬门槛，纳入 CheckGuardrails
 
 
 class TrajectoryResult(str, enum.Enum):
@@ -123,9 +124,15 @@ class Trajectory:
 # ---------------------------------------------------------------------------
 @dataclass
 class Plan:
-    """Orchestrator 单步输出 + 最佳候选（TRD §3.2）。"""
+    """Orchestrator 单步输出 + 最佳候选（TRD §3.2）。
+
+    HR-2：Orchestrator 只产出「路由动作 + 高层语义意图」；具体产物（特征清单/cohort SQL/
+    具体 strategy）由子 agent 依据自身 typed input 决定。`config` 仅保留为可选路由提示
+    （兼容回放/单测），生产流程不再承载子 agent 产物。
+    """
 
     action: AgentType = AgentType.TERMINATE
+    intent: str = ""                       # 高层语义意图（如「稳定优先下恢复 KS」）
     config: dict = field(default_factory=dict)
     reasoning: str = ""
     score: Optional[float] = None          # best-of-N 偏好得分（仅 Full 档）
@@ -165,6 +172,11 @@ class ScenarioConfig:
     min_sample_per_segment: int = 200
     delta_trigger: float = 0.03
     tmax: int = 10
+    # HR-8：场景目标 OOT KS（TargetMet 用；None 时回退到漂移前基线 trigger.ks_base）。
+    target_ks: Optional[float] = None
+    # HR-3：业务硬约束——这些客群/分段不得被 DataSelect 剔除（防 reward-hacking）。
+    protected_segments: list = field(default_factory=list)
+    # 兼容保留（HR-8 起不再作收敛闸门）。
     target_ks_recovery_min: float = 0.0
     best_of_n: int = 3
     align_weights: tuple = (1.0, 2.0, 1.5)

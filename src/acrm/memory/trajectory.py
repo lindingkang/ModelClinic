@@ -6,8 +6,18 @@ from __future__ import annotations
 
 import json
 
-from src.acrm.types import (Trajectory, Step, State, Action, Outcome,
+from src.acrm.types import (Trajectory, Step, State, Action, Outcome, AgentType,
                              DriftTrigger, TrajectoryResult, to_dict)
+
+
+def _coerce_agent(value) -> AgentType:
+    """把落盘/回读的 agent 字符串还原为 AgentType（HR-4 暖机回读需要 .value）。"""
+    if isinstance(value, AgentType):
+        return value
+    try:
+        return AgentType(value)
+    except (ValueError, TypeError):
+        return AgentType.TERMINATE
 
 
 def _fmt_unstable(features: list) -> str:
@@ -95,7 +105,7 @@ def _from_dict(d: dict) -> Trajectory:
         )
         act = sd.get("action", {})
         action = Action(
-            agent=act.get("agent", "Terminate"),
+            agent=_coerce_agent(act.get("agent", "Terminate")),
             intent=act.get("intent", ""),
             config=act.get("config", {}) or {},
             raw=act.get("raw"),

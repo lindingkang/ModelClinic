@@ -17,7 +17,7 @@ from src.acrm.types import (State, Action, Outcome, Step, Trajectory, Plan,
 from src.acrm import agents
 from src.acrm.agents import Specialist
 from src.acrm.knowledge import rules, alignment, fusion
-from src.acrm.knowledge.retrieval import RetrievalStream
+from src.acrm.knowledge.retrieval import RetrievalStream, MemoryManager
 from src.acrm.llm import prompts
 from src.acrm.llm.client import LlmClient, extract_json
 from src.acrm.memory.trajectory import save_trajectory
@@ -41,6 +41,8 @@ class Orchestrator:
 
         self.client = client or LlmClient()
         self._retrieval_stream = retrieval_stream
+        self._memory = None            # HR-4：长期 SAO 记忆（懒创建）
+        self._warmed = False
         self._agents = {}
 
         # 运行时工作内存（shared dict，Specialist 通过它读取/回写，彼此不直连）
@@ -58,7 +60,9 @@ class Orchestrator:
         self.best_state = None
         self.best_score = float("-inf")
 
-        # BUG-3：触发时刻的初始 Gap（target_met 里要求泛化不劣化）
+        # HR-8：事件/生产口径的原始触发信号（用于 TargetMet 目标 KS，避免被重校准污染）
+        self._baseline_trigger = None
+        # BUG-3：触发时刻的初始 Gap（历史兼容保留，HR-8 起不再作收敛闸门）
         self._initial_gap = None
         # BUG-1：本轮 best-of-N 候选评分审计痕迹
         self.last_bon_candidates = []
@@ -94,6 +98,11 @@ class Orchestrator:
         if valid_df is not None:
             report.sample_sizes["valid"] = len(valid_df)
 
+        # HR-8：先记住事件/生产口径的原始触发信号，再重校准（重校准仅用于评分与观测，
+        # 不作 TargetMet 的目标基准）。
+        orig_trigger = self.trigger
+        if orig_trigger is not None and getattr(orig_trigger, "ks_base", 0.0) > 1e-9:
+            self._baseline_trigger = orig_trigger
         # 校准触发值（以本次真实计算的指标为准）
         self.trigger = DriftTrigger(
             ks_base=report.ks_train,
@@ -106,6 +115,7 @@ class Orchestrator:
         self._initial_gap = report.gap
 
         obs_days = _window_days(self.train_window)
+        flags0 = _state_flags(report, self.trigger, obs_days)
         s0 = State(
             scenario_id=self.scenario.scenario_id,
             round=0,
@@ -115,7 +125,7 @@ class Orchestrator:
             obs_window=obs_days,
             cohort_size=len(train_df),
             feature_count=len(cat_features),
-            flags={"ks_delta": self.trigger.delta},
+            flags=flags0,
         )
 
         self.context = {
@@ -138,7 +148,11 @@ class Orchestrator:
             "psi_features": report.psi_features,
             "iv_features": report.iv_features,
             "feedback": "",
+            # HR-3/HR-4 运行期工作记忆：typed inputs 与纵向尝试历史
+            "train_attempts": [],
+            "shap": {},
         }
+        self._refresh_typed_inputs(s0)
         self._record_best(report, s0)
         return s0
 
@@ -161,8 +175,10 @@ class Orchestrator:
             return
         feature_cols = list(self.context.get("feature_cols") or self.catalog_features or [])
         strategy = self.context.get("strategy", "base")
+        # HR-7：preliminary 用便宜档（限制树数量），权威指标由 TrainStrategist 正式训练给出。
         model, _ = lgbm.train(train_df, feature_cols, "y",
-                              valid_df=self.context.get("valid_df"), strategy=strategy)
+                              valid_df=self.context.get("valid_df"), strategy=strategy,
+                              fast=True)
         report = compute_metrics(model, train_df, oot_df, feature_cols)
         if self.context.get("valid_df") is not None:
             report.sample_sizes["valid"] = len(self.context["valid_df"])
@@ -170,6 +186,8 @@ class Orchestrator:
         self.context["report"] = report
         self.context["psi_features"] = report.psi_features
         self.context["iv_features"] = report.iv_features
+        self.context["sample_sizes"] = report.sample_sizes
+        self.context["shap"] = {}
 
     def _split_windows(self):
         from src.acrm.data.drift import filter_window
@@ -224,7 +242,9 @@ class Orchestrator:
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": user}]
 
-        rec = self.client.chat_record(messages)
+        # HR-5：best-of-N 开启时用较高温度制造候选多样性（否则恒为 0→候选全同）。
+        temperature = settings.LLM_CANDIDATE_TEMPERATURE if self._use_best_of_n() else 0.0
+        rec = self.client.chat_record(messages, temperature=temperature)
         self.last_llm_request = messages
         self.last_llm_response = rec.get("raw_response")
         self.last_llm_content = rec.get("content", "")
@@ -260,8 +280,8 @@ class Orchestrator:
         delegate 执行 → _refit_and_eval → alignment.score(report, trigger)」得出偏好分；
         评分结束丢弃克隆、恢复原 context，绝不污染主状态。违规/无法评估返回 None。
         """
-        import copy
-
+        if plan.action == AgentType.TERMINATE:
+            return None  # Terminate 无可执行产物，不参与偏好评分
         violations = rules.validate(plan, self._fusion_ctx())
         if violations:
             self.last_bon_candidates.append(
@@ -269,11 +289,16 @@ class Orchestrator:
             return None
 
         saved = self.context
-        cloned = copy.deepcopy(saved)
+        # HR-7：浅拷贝足够——专家以「替换」方式更新 train_df/feature_cols/report，
+        # 不做就地修改；仅 train_attempts 为就地 append，需单独复制，避免污染主状态。
+        cloned = dict(saved)
+        if isinstance(cloned.get("train_attempts"), list):
+            cloned["train_attempts"] = list(cloned["train_attempts"])
         # 清掉旧 model/report，保证评分反映的是「本候选」执行后的结果，而非上一轮的陈旧指标。
         cloned["model"] = None
         cloned["report"] = None
         cloned["refit_skipped"] = False
+        cloned["state"] = state
         self.context = cloned
         try:
             action = self.parse_action(plan)
@@ -298,8 +323,9 @@ class Orchestrator:
             # BUG-8：不把未知动作静默当成 TERMINATE，改抛可重试异常交由 fusion re-prompt。
             raise ValueError(f"LLM 输出了无法识别的 action={data.get('action')!r}，请严格按 schema 输出。")
         config = data.get("config") if isinstance(data.get("config"), dict) else {}
+        intent = str(data.get("intent", "") or "")
         reasoning = str(data.get("reasoning", ""))
-        return Plan(action=action, config=config, reasoning=reasoning)
+        return Plan(action=action, intent=intent, config=config, reasoning=reasoning)
 
     @property
     def retrieval_stream(self) -> RetrievalStream:
@@ -307,28 +333,65 @@ class Orchestrator:
             self._retrieval_stream = RetrievalStream()
         return self._retrieval_stream
 
+    @property
+    def memory(self) -> MemoryManager:
+        """HR-4：长期 SAO 记忆的唯一入口。"""
+        if self._memory is None:
+            self._memory = MemoryManager(self.retrieval_stream)
+        return self._memory
+
+    def _warmup_memory(self) -> None:
+        if self._warmed:
+            return
+        self._warmed = True
+        if not (self.scenario.use_retrieval and settings.RETRIEVAL_WARMUP):
+            return
+        try:
+            self.memory.load()
+            self.memory.warmup()
+        except Exception:
+            pass
+
     def _history_text(self) -> str:
+        """HR-4/HR-7：序列化**完整 ⟨s,a,o⟩**（含每步执行后指标），不再压成一行摘要。"""
         if self.traj is None or not self.traj.steps:
             return ""
-        lines = []
-        for s in self.traj.steps:
-            lines.append(f"Round {s.round}: {s.action.agent.value} -> {s.outcome.detail}")
-        return "\n".join(lines)
+        steps = self.traj.steps
+        blocks = []
+        for i, st in enumerate(steps):
+            s, a, o = st.state, st.action, st.outcome
+            intent = f" | intent={a.intent}" if getattr(a, "intent", "") else ""
+            post = _post_metrics(st, steps[i + 1] if i + 1 < len(steps) else None)
+            lines = [
+                f"Round {st.round}:",
+                f"  s(t-1): KS_train={s.ks_train:.3f}, KS_oot={s.ks_oot:.3f}, "
+                f"PSI={s.psi_oot:.3f}, Gap={s.gap:.3f}, cohort={s.cohort_size}, "
+                f"feat={s.feature_count}",
+                f"  a(t): {a.agent.value}{intent}",
+                f"  o(t): {o.detail}{_outcome_metrics(o)}",
+            ]
+            if post:
+                lines.append(f"  → 执行后: {post}")
+            blocks.append("\n".join(lines))
+        return "\n".join(blocks)
 
     # ------------------------------------------------------------------
     # Phase 2：解析动作 + 派发
     # ------------------------------------------------------------------
     def parse_action(self, plan: Plan) -> Action:
-        intended = {
-            AgentType.DATA_SELECT: "adjust_cohort",
-            AgentType.FEATURE_SELECT: "select_features",
-            AgentType.FEATURE_FILTER: "filter_features",
-            AgentType.TRAIN_STRATEGIST: (plan.config or {}).get("strategy", "train"),
-            AgentType.TERMINATE: "terminate",
-        }.get(plan.action, "")
-        if plan.action == AgentType.TRAIN_STRATEGIST:
-            intended = (plan.config or {}).get("strategy", "base")
-        return Action(agent=plan.action, intent=intended, config=plan.config,
+        # HR-2：Action.intent 承载 Orchestrator 的**高层语义意图**（非具体产物）。
+        intent = (plan.intent or "").strip()
+        if not intent:
+            intent = {
+                AgentType.DATA_SELECT: "adjust_cohort",
+                AgentType.FEATURE_SELECT: "select_features",
+                AgentType.FEATURE_FILTER: "filter_features",
+                AgentType.TRAIN_STRATEGIST: "train",
+                AgentType.MODEL_EVAL: "evaluate",
+                AgentType.EXPLANATION: "explain",
+                AgentType.TERMINATE: "terminate",
+            }.get(plan.action, "")
+        return Action(agent=plan.action, intent=intent, config=plan.config,
                       raw=self.last_llm_content)
 
     def _agent_for(self, agent: AgentType) -> Specialist:
@@ -348,8 +411,81 @@ class Orchestrator:
 
     def delegate(self, action: Action) -> Outcome:
         self.context["config"] = action.config
+        self._prepare_typed_inputs(action)
         specialist = self._agent_for(action.agent)
         return specialist.execute(self.context)
+
+    # ---- HR-3：为各专家装配自身 typed input（对齐论文 Table 1 的 Input 列）----
+    def _target_ks(self) -> float:
+        """场景目标 OOT KS（TargetMet 用）。
+
+        优先级：ScenarioConfig.target_ks > 事件/生产口径原始触发点 ks_base >
+        重校准基线（最后兜底）。HR-8：**不使用** load_context 重校准出的基线自身。
+        """
+        if getattr(self.scenario, "target_ks", None) is not None:
+            return float(self.scenario.target_ks)
+        bt = self._baseline_trigger
+        if bt is not None and getattr(bt, "ks_base", 0.0) > 1e-9:
+            return float(bt.ks_base)
+        return float(self.trigger.ks_base) if self.trigger else 0.0
+
+    def _drift_signal(self, state) -> dict:
+        tr = self.trigger or DriftTrigger()
+        report = self.context.get("report")
+        psi_feats = (report.psi_features if report is not None
+                     else self.context.get("psi_features", {})) or {}
+        drifting = _top_unstable(psi_feats, self.scenario.feature_psi_threshold)
+        rel = (tr.ks_base - tr.ks_trigger) / tr.ks_base if tr.ks_base > 1e-9 else 0.0
+        return {
+            "ks_base": tr.ks_base, "ks_trigger": tr.ks_trigger, "delta": tr.delta,
+            "relative_decay": rel,
+            "ks_oot": getattr(state, "ks_oot", tr.ks_trigger) if state is not None else tr.ks_trigger,
+            "psi_oot": getattr(state, "psi_oot", tr.psi_trigger) if state is not None else tr.psi_trigger,
+            "cohort_size": getattr(state, "cohort_size", 0) if state is not None else 0,
+            "obs_window": getattr(state, "obs_window", 0) if state is not None else 0,
+            "target_ks": self._target_ks(),
+            "drifting_features": drifting,
+            "affected_segments": [],
+        }
+
+    def _business_constraints(self) -> dict:
+        return {
+            "protected_segments": list(getattr(self.scenario, "protected_segments", []) or []),
+            "max_obs_window_days": self.scenario.max_obs_window_days,
+        }
+
+    def _refresh_typed_inputs(self, state) -> None:
+        self.context["drift_signal"] = self._drift_signal(state)
+        self.context["business_constraints"] = self._business_constraints()
+        self.context["biz_req"] = {
+            "intent": "",
+            "goal": (f"稳定优先下把 OOT KS 恢复到 ≥ {self._target_ks():.3f}，"
+                     f"并保持 PSI < {self.scenario.psi_threshold:.2f}"),
+            "constraints": "只选/筛已有特征、禁泄露、保护受保护客群",
+        }
+        report = self.context.get("report")
+        if report is not None:
+            self.context["sample_sizes"] = report.sample_sizes
+
+    def _prepare_typed_inputs(self, action: Action) -> None:
+        state = self.context.get("state")
+        self._refresh_typed_inputs(state)
+        self.context["biz_req"] = dict(self.context.get("biz_req", {}))
+        self.context["biz_req"]["intent"] = action.intent or ""
+        if action.agent == AgentType.EXPLANATION:
+            self.context["shap"] = self._compute_shap()
+
+    def _compute_shap(self) -> dict:
+        model = self.context.get("model")
+        train_df = self.context.get("train_df")
+        feature_cols = list(self.context.get("feature_cols", []) or [])
+        if model is None or train_df is None or not feature_cols:
+            return {}
+        try:
+            from src.acrm.models import lgbm
+            return lgbm.shap_contributions(model, train_df, feature_cols)
+        except Exception:
+            return {}
 
     # ------------------------------------------------------------------
     # Phase 3 / 4：状态更新 + 双终止
@@ -391,8 +527,17 @@ class Orchestrator:
         return state
 
     def check_guardrails(self, state: State) -> bool:
-        """客观护栏校验：特征 PSI + 观察窗口 + 最小样本 + 泄露（缺一不可）。"""
+        """客观护栏校验：特征 PSI + 模型级 PSI + 观察窗口 + 最小样本（缺一不可）。"""
         v = list(rules.validate_state(state, self.scenario))
+        # HR-8：模型级(部署)PSI 是 CheckGuardrails 的硬门槛。
+        if float(state.psi_oot or 0.0) >= self.scenario.psi_threshold:
+            from src.acrm.types import GuardrailViolation, RuleType
+            v.append(GuardrailViolation(
+                rule=RuleType.MODEL_PSI,
+                message=(f"Rejected: 模型级 PSI={float(state.psi_oot):.3f} "
+                         f"≥ {self.scenario.psi_threshold:.2f}。"),
+                detail={"psi_oot": float(state.psi_oot),
+                        "threshold": self.scenario.psi_threshold}))
         report = self.context.get("report")
         if report and report.sample_sizes:
             ss = report.sample_sizes
@@ -407,18 +552,14 @@ class Orchestrator:
         return len(v) == 0
 
     def target_met(self, state: State) -> bool:
-        """目标达标：OOT KS 相对触发点恢复 且 PSI < 阈值 且泛化不劣化。
+        """HR-8：严格对齐论文——TargetMet = OOT KS 达到场景目标 KS。
 
-        BUG-3：`target_ks_recovery_min` 默认为 0.0 时门限过弱，子集重校准触发点可能被
-        baseline 过拟合放大（ks_trigger 虚高反而容易「恢复」）。故额外要求：
-        当前 Gap 不得劣于触发时刻的初始 Gap（泛化不劣化），并把 `target_ks_recovery_min`
-        改为可通过 env/config（settings.TARGET_KS_RECOVERY_MIN / scenario profile）配置。
+        收敛 = `check_guardrails(st) and target_met(st)`（见 run() Phase 4）。
+        - 不使用「过拟合基线 gap」或「相对重校准触发点」作为收敛闸门；
+        - 目标 KS 默认=漂移前基线 `trigger.ks_base`，可由 `ScenarioConfig.target_ks` 覆盖；
+        - `Cgap=|KS_train−KS_oot|` 仅用于 Alignment 偏好评分排序，不作收敛判据。
         """
-        recovered = state.ks_oot >= self.trigger.ks_trigger + self.scenario.target_ks_recovery_min
-        stable = state.psi_oot < self.scenario.psi_threshold
-        init_gap = self._initial_gap
-        not_degraded = (init_gap is None) or (state.gap <= init_gap + 1e-9)
-        return bool(recovered and stable and not_degraded)
+        return bool(state.ks_oot >= self._target_ks() - 1e-9)
 
     def _record_best(self, report, state: State) -> None:
         if report is None:
@@ -442,6 +583,9 @@ class Orchestrator:
         self.traj = Trajectory(scenario_id=self.scenario.scenario_id,
                                trigger=self.trigger, steps=[],
                                result=TrajectoryResult.TMAX_EXCEEDED)
+        # HR-4：run 前暖机检索记忆（修复冷启动空索引导致 few-shot 永不生效）。
+        self._warmup_memory()
+        print(f"  目标 OOT KS≥{self._target_ks():.3f}；检索记忆规模={len(self.memory)}", flush=True)
 
         for t in range(1, self.scenario.tmax + 1):
             self.context["state"] = state
@@ -532,9 +676,12 @@ class Orchestrator:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         path = settings.LOGS_DIR / self.scenario.scenario_id / f"trajectory_{ts}.json"
         save_trajectory(self.traj, path)
+        # HR-4：会话结束，经 MemoryManager（唯一写入口）蒸馏长期 SAO 并持久化索引。
         if self.scenario.use_retrieval and self.traj.steps:
             try:
-                self.retrieval_stream.add_trajectory(self.traj, traj_id=self.scenario.scenario_id)
+                self.memory.remember(self.traj,
+                                     traj_id=f"{self.scenario.scenario_id}:{ts}")
+                self.memory.save()
             except Exception:
                 pass
 
@@ -542,6 +689,74 @@ class Orchestrator:
 # ---------------------------------------------------------------------------
 # 工具函数
 # ---------------------------------------------------------------------------
+def _top_map(d: dict, k: int) -> dict:
+    if not d:
+        return {}
+    items = sorted(d.items(), key=lambda kv: -float(kv[1]))[:k]
+    return {str(n): float(v) for n, v in items}
+
+
+def _state_flags(report, trigger, obs_days: int) -> dict:
+    """把逐特征 PSI/IV 与样本量压入 s_t.flags（供检索多视图编码与 typed input 复用）。"""
+    flags = {"ks_delta": float(getattr(trigger, "delta", 0.0) or 0.0),
+             "ks_base": float(getattr(trigger, "ks_base", 0.0) or 0.0)}
+    if trigger is not None and getattr(trigger, "ks_base", 0.0) > 1e-9:
+        flags["relative_decay"] = (trigger.ks_base - trigger.ks_trigger) / trigger.ks_base
+    if report is not None:
+        flags["psi_features"] = _top_map(report.psi_features or {}, 40)
+        flags["iv_features"] = _top_map(report.iv_features or {}, 40)
+        ss = report.sample_sizes or {}
+        good, bad = ss.get("good"), ss.get("bad")
+        if good is not None:
+            flags["good"] = int(good)
+        if bad is not None:
+            flags["bad"] = int(bad)
+        try:
+            g, b = int(good or 0), int(bad or 0)
+            if g + b > 0:
+                flags["bad_rate"] = b / (g + b)
+        except (TypeError, ValueError):
+            pass
+    return flags
+
+
+def _fmt_metric_map(m: dict) -> str:
+    def f(k, d=0.0):
+        try:
+            return f"{float(m.get(k, d)):.3f}"
+        except (TypeError, ValueError):
+            return "?"
+    return (f"KS_train={f('ks_train')}, KS_oot={f('ks_oot')}, "
+            f"PSI={f('psi_oot')}, Gap={f('gap')}")
+
+
+def _outcome_metrics(o) -> str:
+    m = getattr(o, "updated_metrics", {}) or {}
+    if not m:
+        return ""
+    if "ks_oot" in m:
+        return f" | metrics: {_fmt_metric_map(m)}"
+    if "cohort_size" in m:
+        return f" | cohort_size={m.get('cohort_size')}"
+    if "kept_features" in m:
+        return (f" | kept={len(m.get('kept_features') or [])}, "
+                f"removed={len(m.get('removed_features') or [])}")
+    if "nominated_features" in m:
+        return f" | nominated={len(m.get('nominated_features') or [])}"
+    return ""
+
+
+def _post_metrics(step, next_step) -> str:
+    m = getattr(step.outcome, "updated_metrics", {}) or {}
+    if "ks_oot" in m:
+        return _fmt_metric_map(m)
+    if next_step is not None and getattr(next_step, "state", None) is not None:
+        s = next_step.state
+        return (f"KS_train={s.ks_train:.3f}, KS_oot={s.ks_oot:.3f}, PSI={s.psi_oot:.3f}, "
+                f"Gap={s.gap:.3f}, cohort={s.cohort_size}, feat={s.feature_count}")
+    return ""
+
+
 def _brief(config: dict, max_keys: int = 8) -> dict:
     """把 config 精简展示（截断大字段，便于进度打印）。"""
     if not isinstance(config, dict):

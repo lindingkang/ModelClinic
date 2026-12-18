@@ -15,13 +15,14 @@ class ExplanationAgent(Specialist):
 
     def execute(self, context: dict) -> Outcome:
         report = context.get("report")
+        shap = context.get("shap")
         if report is None:
             summary = "无可用指标报告。"
         else:
             try:
                 raw = self._llm().chat([
                     {"role": "system", "content": prompts.explanation_system()},
-                    {"role": "user", "content": prompts.explanation_user(report)},
+                    {"role": "user", "content": prompts.explanation_user(report, shap)},
                 ])
                 summary = raw.strip()
             except Exception:

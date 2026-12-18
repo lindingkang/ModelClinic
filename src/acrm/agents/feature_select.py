@@ -51,8 +51,9 @@ class FeatureSelectAgent(Specialist):
         state = context.get("state")
         catalog_features = list(context.get("catalog_features", []) or [])
         config = context.get("config", {}) or {}
-        # 若 orchestrator 已在 config 里给出 features，可直接沿用（省一次 LLM 调用）
+        # 兼容：config 显式给出 features 时作为 hint；生产流程由本专家按 biz req 自行提名（HR-2/HR-3）。
         pre_conf = config.get("features")
+        biz_req = context.get("biz_req")
 
         if isinstance(pre_conf, (list, tuple)) and pre_conf:
             feats = parse_feature_list({"features": list(pre_conf)}, catalog_features)
@@ -60,7 +61,8 @@ class FeatureSelectAgent(Specialist):
             try:
                 raw = self._llm().chat([
                     {"role": "system", "content": prompts.feature_select_system()},
-                    {"role": "user", "content": prompts.feature_select_user(state, catalog_features)},
+                    {"role": "user",
+                     "content": prompts.feature_select_user(state, catalog_features, biz_req)},
                 ])
                 feats = parse_feature_list(extract_json(raw), catalog_features)
             except Exception:

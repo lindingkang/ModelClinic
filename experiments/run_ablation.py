@@ -24,8 +24,8 @@ def parse_args():
     p = argparse.ArgumentParser(description="AC-2 四档消融")
     p.add_argument("--scenario", type=str, default=None)
     p.add_argument("--subset", type=int, default=settings.EVAL_SUBSET_SIZE)
-    p.add_argument("--tmax", type=int, default=3)
-    p.add_argument("--best-of-n", type=int, default=1)
+    p.add_argument("--tmax", type=int, default=8)   # HR-7
+    p.add_argument("--best-of-n", type=int, default=None)
     p.add_argument("--full", action="store_true", help="完整精度（不分子集）")
     return p.parse_args()
 

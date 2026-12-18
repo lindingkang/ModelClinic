@@ -49,6 +49,9 @@ def build_scenario(event, tmax=None, best_of_n=None, **overrides) -> ScenarioCon
         min_sample_per_segment=profile.get("min_sample_per_segment", settings.MIN_SAMPLE_PER_SEGMENT),
         delta_trigger=profile.get("delta_trigger", settings.KS_DECAY_DELTA),
         tmax=int(tmax if tmax is not None else profile.get("tmax", settings.TMAX)),
+        # HR-8：场景目标 OOT KS（默认 None → Orchestrator 回退到漂移前基线 ks_base）
+        target_ks=profile.get("target_ks", event.get("target_ks")),
+        protected_segments=list(profile.get("protected_segments", []) or []),
         target_ks_recovery_min=profile.get("target_ks_recovery_min", settings.TARGET_KS_RECOVERY_MIN),
         best_of_n=int(best_of_n if best_of_n is not None else profile.get("best_of_n", settings.BEST_OF_N)),
         align_weights=tuple(profile.get("align_weights", settings.ALIGN_WEIGHTS)),

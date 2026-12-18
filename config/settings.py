@@ -29,6 +29,8 @@ LLM_DS_MODEL = os.getenv("LLM_DS_MODEL", "DeepSeek-V4.1-Flash-1017-Event")
 # 推理模型（GLM-5.3-Flash 会先吐 reasoning_content），必须给足 token 预算
 LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "4096"))
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.0"))
+# HR-5：best-of-N 开启时的候选采样温度（>0 才可能产生不同候选）。
+LLM_CANDIDATE_TEMPERATURE = float(os.getenv("LLM_CANDIDATE_TEMPERATURE", "0.8"))
 LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "180"))
 
 
@@ -68,6 +70,12 @@ EMBED_MODEL = os.getenv("EMBED_MODEL", "Qwen3-Embedding-8B")  # ADR-6：默认�
 # ---------- 检索流（Retrieval，FR-9）----------
 RETRIEVAL_TOP_K = int(os.getenv("RETRIEVAL_TOP_K", "3"))
 RETRIEVAL_SIM_FLOOR = float(os.getenv("RETRIEVAL_SIM_FLOOR", "0.60"))  # 弱匹配阈值
+# HR-6：多视图 + 晚期融合。视图权重（全局 / 特征 / 客群），特征名 hashing 维度。
+RETRIEVAL_VIEW_WEIGHTS = tuple(float(x) for x in
+                               os.getenv("RETRIEVAL_VIEW_WEIGHTS", "0.4,0.4,0.2").split(","))
+RETRIEVAL_HASH_DIM = int(os.getenv("RETRIEVAL_HASH_DIM", "256"))
+# HR-4：run 前从历史轨迹暖机检索记忆（修复冷启动空索引）。
+RETRIEVAL_WARMUP = os.getenv("RETRIEVAL_WARMUP", "1") not in ("0", "false", "False", "")
 
 # ---------- 对齐流（Alignment，no-DPO surrogate，FR-10/FR-11，ADR-5）----------
 BEST_OF_N = int(os.getenv("BEST_OF_N", "3"))          # best-of-N 候选数
@@ -91,6 +99,9 @@ MIN_SAMPLE_PER_SEGMENT = int(os.getenv("MIN_SAMPLE_PER_SEGMENT", "200"))  # 最�
 IV_WEAK_THRESHOLD = float(os.getenv("IV_WEAK_THRESHOLD", "0.02"))  # 弱 IV 剔除阈值
 # BUG-3：目标恢复门限（target_ks_recovery_min）支持 env/config 配置。
 TARGET_KS_RECOVERY_MIN = float(os.getenv("TARGET_KS_RECOVERY_MIN", "0.0"))
+
+# HR-7：preliminary（数据/特征步后的便宜重评估）限制树数量，权威指标由正式训练给出。
+PRELIM_ESTIMATORS = int(os.getenv("PRELIM_ESTIMATORS", "80"))
 
 # per-scenario 覆盖（FR-7 / 论文 Appendix D 可配置护栏）
 SCENARIO_PROFILES: dict = {}

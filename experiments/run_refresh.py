@@ -22,8 +22,9 @@ def parse_args():
     p = argparse.ArgumentParser(description="AC-1 单次端到端刷新")
     p.add_argument("--scenario", type=str, default=None, help="事件 id")
     p.add_argument("--subset", type=int, default=settings.EVAL_SUBSET_SIZE, help="训练子集规模（0=不采样）")
-    p.add_argument("--tmax", type=int, default=3)
-    p.add_argument("--best-of-n", type=int, default=1)
+    p.add_argument("--tmax", type=int, default=8)   # HR-7：≥6，留重复步余量
+    p.add_argument("--best-of-n", type=int, default=None,
+                   help="候选数；默认取 settings.BEST_OF_N（alignment 开启时>1 才生效，HR-5）")
     p.add_argument("--full", action="store_true", help="完整精度（不分子集）")
     return p.parse_args()
 
@@ -61,12 +62,12 @@ def main():
               f"PSI={psi:.3f}, Gap={gap:.3f}")
         print(f"触发点（事件口径）: KS_base={event.get('ks_base')}, "
               f"KS_trigger={event.get('ks_trigger')}；Δ={event.get('delta'):+.3f}")
-        # BUG-2：终止判定用 load_context 重校准后的触发点，打印恢复值也用同一口径，避免口径不一。
-        calib_ks = summary.get("trigger_ks")
-        if calib_ks is not None:
-            print(f"KS 恢复: {ks_ot - calib_ks:+.3f}（重校准触发点={calib_ks:.4f}）")
-        else:
-            print(f"KS 恢复: {ks_ot - event.get('ks_trigger'):+.3f}（相对事件触发点）")
+        # HR-8：Rperf = KSfinal − KStrigger（OOT，基准=事件/生产触发时 OOT KS）。
+        base_ks = float(event.get("ks_trigger", 0.0) or 0.0)
+        target_ks = float(event.get("target_ks") or event.get("ks_base") or 0.0)
+        print(f"KS 恢复(Rperf，相对事件 KStrigger={base_ks:.4f}): {ks_ot - base_ks:+.3f}")
+        print(f"场景目标 KS={target_ks:.4f} → target_met={ks_ot >= target_ks}；"
+              f"结果={summary['result']}")
     else:
         print("未能训练出模型（未发生 TrainStrategist 动作）。")
     print(f"日志: {settings.LOGS_DIR / event['event_id']}")

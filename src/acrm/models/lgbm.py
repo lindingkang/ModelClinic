@@ -26,12 +26,15 @@ def _base_params() -> dict:
 
 
 def train(train_df, feature_cols, y_col: str = "y", valid_df=None,
-          strategy: str = "base", n_estimators: int = None):
+          strategy: str = "base", n_estimators: int = None, fast: bool = False):
     """训练 LightGBM 二分类模型。
 
+    `fast=True`（HR-7）：preliminary 便宜评估，限制树数量（权威指标仍由正式训练给出）。
     返回 (model, dict)：model 为 LGBMClassifier；dict 含 train_ks / valid_ks。
     """
     params = _base_params()
+    if fast and n_estimators is None:
+        n_estimators = settings.PRELIM_ESTIMATORS
     if n_estimators is not None:
         params["n_estimators"] = int(n_estimators)
     params.update(map_intent(strategy))
@@ -68,3 +71,32 @@ def predict(model, df, feature_cols) -> np.ndarray:
     if isinstance(iters, int) and iters > 0:
         return model.predict_proba(df[feature_cols], num_iteration=iters)[:, 1]
     return model.predict_proba(df[feature_cols])[:, 1]
+
+
+def shap_contributions(model, df, feature_cols, max_features: int = 20) -> dict:
+    """LightGBM 原生 SHAP 贡献（HR-3：Explanation 的 typed input）。
+
+    使用 `pred_contrib=True`（等价 TreeSHAP，无需额外 shap 依赖）。
+    返回 {feature: {"mean_abs": float, "mean_signed": float}}，按 mean_abs 降序取前 `max_features`。
+    失败时返回 {}（不阻断主流程）。
+    """
+    try:
+        iters = getattr(model, "best_iteration_", None)
+        kwargs = {"pred_contrib": True}
+        if isinstance(iters, int) and iters > 0:
+            kwargs["num_iteration"] = iters
+        contrib = np.asarray(model.predict(df[feature_cols], **kwargs))
+    except Exception:
+        return {}
+    if contrib.ndim != 2 or contrib.shape[1] < len(feature_cols) + 1:
+        return {}
+    values = contrib[:, :len(feature_cols)]
+    out = {}
+    for i, name in enumerate(feature_cols):
+        col = values[:, i]
+        out[str(name)] = {
+            "mean_abs": float(np.mean(np.abs(col))),
+            "mean_signed": float(np.mean(col)),
+        }
+    top = sorted(out.items(), key=lambda kv: -kv[1]["mean_abs"])[:max_features]
+    return dict(top)

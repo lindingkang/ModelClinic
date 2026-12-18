@@ -1,15 +1,19 @@
-"""集中管理全部 prompt 模板（TRD §4.8 / §4.9）。
+"""集中管理全部 prompt 模板（TRD §4.8 / §4.9，HR-2 / HR-3）。
 
-所有模板函数化、可审计：同一输入必然产出同一 prompt（除少数动态格式化外无随机性），
-供 `audit` 落盘 `llm_request` 复用。规则流禁令、偏好引导、JSON schema 约束在此唯一维护。
+关键职责边界（HR-2）：
+- **Orchestrator 只产出「路由动作 + 高层语义意图 + 理由」**，不替专家决定产物
+  （不输出特征清单 / cohort DSL / 具体 strategy）。
+- 各专家依据**自身 typed input**（HR-3，对齐论文 Table 1 的 Input 列）自行产出产物。
+
+所有模板函数化、可审计：同一输入必然产出同一 prompt，供 `audit` 落盘 `llm_request` 复用。
 """
 from __future__ import annotations
 
 from src.acrm.types import State, MetricReport, ScenarioConfig
 
-# 动作枚举（与 types.AgentType 值一致）
+# 动作枚举（与 types.AgentType 一致；含全部六专家 + 终止）
 ACTION_ENUM = ["DataSelect", "FeatureSelect", "FeatureFilter",
-               "TrainStrategist", "Terminate"]
+               "TrainStrategist", "ModelEval", "Explanation", "Terminate"]
 
 # 训练策略枚举（与 models.solver 支持一致）
 STRATEGY_ENUM = ["base", "high_regularization", "generalization", "more_capacity"]
@@ -42,38 +46,31 @@ def _preference_guide() -> str:
     )
 
 
-def _output_schema() -> str:
+def _routing_schema() -> str:
     return (
-        "每次只输出**单步**行动计划（不要一次性规划全轨迹），且必须输出如下 JSON：\n"
-        '{"action": "<enum>", "config": {...}, "reasoning": "..."}\n'
+        "你的输出是**单步路由计划**（不要一次性规划全轨迹），必须输出如下 JSON：\n"
+        '{"action": "<enum>", "intent": "一句话高层语义意图", "reasoning": "一句话理由"}\n'
         f"action 取值：{' / '.join(ACTION_ENUM)}。\n"
-        "config 字段按动作类型：\n"
-        ' - DataSelect: {"obs_window": int, "perf_window": int, '
-        '"cohort_filter": {递归过滤JSON} 或 null}\n'
-        ' - FeatureSelect: {"features": ["列名", ...]}\n'
-        ' - FeatureFilter: {}\n'
-        ' - TrainStrategist: {"strategy": "' + ' / '.join(STRATEGY_ENUM) + '"}\n'
-        ' - Terminate: {}\n'
+        "意图示例：\"在稳定优先下恢复 OOT KS\"、\"缓解 fico/income 类特征的漂移\"、"
+        "\"尝试抗过拟合策略压低 Gap\"、\"复核指标并总结\"。\n"
+        "注意：你**只决定下一步调谁与高层意图**；具体产物（选哪些特征、cohort 过滤、"
+        "具体训练策略）由对应专家依据其专属输入自行决定，**不要替它们决定**。\n"
         "reasoning 用一句话说明理由（审计用）。\n"
     )
 
 
 def orchestrator_system(cfg: ScenarioConfig = None, include_preference: bool = True) -> str:
-    """Orchestrator system prompt：硬约束 + 偏好引导 + JSON schema。
-
-    `include_preference` 为 False 时（消融 Rules Only / Rules+Retrieval 档）不含
-    Alignment 的偏好引导（no-DPO surrogate），保证流开关口径一致。
-    """
+    """Orchestrator system prompt：硬约束 + 偏好引导 + 路由 schema（无产物）。"""
     cfg = cfg or ScenarioConfig()
     parts = [
         "你是信贷风控模型自动刷新系统（ACRM）的 Orchestrator。",
-        "你通过向 Specialist 层下发「语义动作」来逐步恢复一个发生漂移的风控模型。",
+        "你通过向 Specialist 层下发「语义动作 + 高层意图」来逐步恢复一个发生漂移的风控模型。",
         "",
         _rule_ban_list(cfg),
     ]
     if include_preference:
         parts += ["", _preference_guide()]
-    parts += ["", _output_schema()]
+    parts += ["", _routing_schema()]
     return "\n".join(parts)
 
 
@@ -91,7 +88,7 @@ def build_few_shot(serialized_trajectories) -> str:
 
 def orchestrator_user(state: State, retry_msgs=None, few_shot_text: str = "",
                       history_text: str = "") -> str:
-    """Orchestrator user prompt：当前状态 + 检索 few-shot + 累计轨迹 + 单步指令。"""
+    """Orchestrator user prompt：当前状态 + 检索 few-shot + 累计轨迹（完整 SAO）+ 单步指令。"""
     lines = []
     if few_shot_text:
         lines.append(few_shot_text)
@@ -100,7 +97,7 @@ def orchestrator_user(state: State, retry_msgs=None, few_shot_text: str = "",
     lines.append(_state_block(state))
     if history_text:
         lines.append("")
-        lines.append("本会话累计轨迹（前面已执行的动作与结果）：")
+        lines.append("本会话累计轨迹（前面每步的 ⟨状态, 动作, 结果⟩，含执行后指标）：")
         lines.append(history_text)
     if retry_msgs:
         lines.append("")
@@ -108,11 +105,14 @@ def orchestrator_user(state: State, retry_msgs=None, few_shot_text: str = "",
         for m in retry_msgs:
             lines.append(f" - {m}")
     lines.append("")
-    lines.append("请输出**单步**行动计划（JSON）或 Terminate。")
+    lines.append("请输出**单步**路由计划（JSON）：下一步调哪个专家 + 高层意图；或 Terminate。")
     return "\n".join(lines)
 
 
 def _state_block(s: State) -> str:
+    # 过滤掉逐特征 PSI/IV 大字典（否则撑爆 prompt）；稳定性已由 unstable_features 呈现。
+    flags = {k: v for k, v in (s.flags or {}).items()
+             if k not in ("psi_features", "iv_features")}
     return (
         f"scenario_id={s.scenario_id}, round={s.round}\n"
         f"KS_train={s.ks_train:.3f}, KS_oot={s.ks_oot:.3f}, PSI={s.psi_oot:.3f}, "
@@ -120,7 +120,7 @@ def _state_block(s: State) -> str:
         f"不稳定特征(top): {_fmt_unstable(s)}\n"
         f"obs_window={s.obs_window}d, cohort_size={s.cohort_size}, "
         f"feature_count={s.feature_count}\n"
-        f"flags={s.flags}"
+        f"flags={flags}"
     )
 
 
@@ -143,8 +143,8 @@ def _fmt_unstable(s: State) -> str:
 def data_select_system(cfg: ScenarioConfig = None) -> str:
     cfg = cfg or ScenarioConfig()
     return (
-        "你是 ACRM 的 Data Select 专家。根据漂移信号生成可审计的 cohort DSL"
-        "（客群选择 + 观察窗口），用于调整训练分布。\n"
+        "你是 ACRM 的 Data Select 专家。依据「漂移信号 + 业务约束」自行决定 cohort DSL"
+        "（客群选择 + 观察窗口 / 表现窗口），用于调整训练分布。\n"
         "只输出 JSON，schema：\n"
         '{"obs_window": int, "perf_window": int, "cohort_filter": {...} 或 null}\n'
         "单位：obs_window 为「天」（训练集放款时间跨度）；perf_window 为「月」"
@@ -153,70 +153,194 @@ def data_select_system(cfg: ScenarioConfig = None) -> str:
         "cohort_filter 支持 and/or/not 与叶子算子 "
         "eq/neq/in/not_in/gt/gte/lt/lte/between/is_null/not_null。\n"
         "叶子示例：{\"field\": \"home_ownership\", \"op\": \"in\", \"value\": [\"MORTGAGE\"]}。\n"
+        "业务铁律：**不得为提高指标而剔除受保护客群/分段**（防 reward-hacking）。\n"
     )
 
 
-def data_select_user(state: State) -> str:
-    return (
-        f"当前漂移状态：KS_oot={state.ks_oot:.3f}, PSI={state.psi_oot:.3f}, "
-        f"obs_window={state.obs_window}d, cohort_size={state.cohort_size}。\n"
-        "请输出用于下一轮训练的 cohort DSL JSON。"
-    )
+def data_select_user(state: State, drift_signal: dict = None,
+                     business_constraints: dict = None) -> str:
+    """DataSelect typed input（HR-3）：漂移诊断 + 业务约束。"""
+    lines = ["【漂移信号 / 诊断】"]
+    if drift_signal:
+        ds = drift_signal
+        lines.append(
+            f"KS 从 {ds.get('ks_base', 0):.3f} 掉到 {ds.get('ks_trigger', 0):.3f}"
+            f"（Δ={ds.get('delta', 0):+.3f}，相对衰减={ds.get('relative_decay', 0):.1%}）；"
+            f"当前 KS_oot={ds.get('ks_oot', 0):.3f}，目标 KS≥{ds.get('target_ks', 0):.3f}。")
+        lines.append(f"模型级 PSI={ds.get('psi_oot', 0):.3f}；cohort_size={ds.get('cohort_size')}，"
+                     f"obs_window={ds.get('obs_window')}d。")
+        drifting = ds.get("drifting_features") or []
+        if drifting:
+            desc = ", ".join(f"{d.get('name')}(PSI={d.get('psi', 0):.2f})"
+                             for d in drifting[:8] if isinstance(d, dict))
+            lines.append(f"漂移特征(top)：{desc}")
+        segs = ds.get("affected_segments") or []
+        if segs:
+            lines.append(f"疑似受影响客群/分段：{segs}")
+    else:
+        lines.append(f"KS_oot={state.ks_oot:.3f}, PSI={state.psi_oot:.3f}, "
+                     f"obs_window={state.obs_window}d, cohort_size={state.cohort_size}。")
+    lines.append("")
+    lines.append("【业务硬约束】")
+    bc = business_constraints or {}
+    protected = bc.get("protected_segments") or []
+    if protected:
+        lines.append(f"受保护客群（不得剔除）：{protected}")
+    lines.append(f"obs_window 上限：{bc.get('max_obs_window_days')} 天；禁止泄露列。")
+    lines.append("")
+    lines.append("请据此输出用于下一轮训练的 cohort DSL JSON。")
+    return "\n".join(lines)
+
+
+# 常见 Lending Club 列的业务语义（HR-3：FeatureSelect 需要列义而非光列名）
+_FEATURE_SEMANTICS = {
+    "loan_amnt": "借款金额", "funded_amnt": "实际放款金额", "int_rate": "利率",
+    "installment": "月供", "grade": "信用等级", "sub_grade": "信用子等级",
+    "emp_length": "工作年限", "home_ownership": "房屋所有权", "annual_inc": "年收入",
+    "verification_status": "收入核验状态", "purpose": "借款用途", "dti": "债务收入比",
+    "delinq_2yrs": "近2年逾期次数", "earliest_cr_line": "最早信用开户时间",
+    "fico_range_low": "FICO下限", "fico_range_high": "FICO上限",
+    "inq_last_6mths": "近6月查询次数", "open_acc": "开放账户数", "pub_rec": "公共记录数",
+    "revol_bal": "循环余额", "revol_util": "循环额度使用率", "total_acc": "总账户数",
+    "mort_acc": "房贷账户数", "acc_open_past_24mths": "近24月新开账户",
+    "avg_cur_bal": "平均当前余额", "bc_open_to_buy": "银行卡可用额度",
+    "bc_util": "银行卡使用率", "chargeoff_within_12_mths": "12月内坏账核销",
+    "collections_12_mths_ex_med": "12月内催收(除医疗)", "mths_since_last_delinq": "距上次逾期月数",
+    "mths_since_last_record": "距上次公共记录月数", "pub_rec_bankruptcies": "破产记录",
+    "term": "期限", "issue_d": "放款月份", "loan_status": "还款状态(标签,禁止入模)",
+}
+
+
+def describe_feature(name: str) -> str:
+    n = str(name)
+    if n in _FEATURE_SEMANTICS:
+        return _FEATURE_SEMANTICS[n]
+    low = n.lower()
+    if "fico" in low:
+        return "FICO 信用分相关"
+    if "int_rate" in low or "rate" in low:
+        return "利率相关"
+    if "dti" in low:
+        return "债务收入比相关"
+    if "util" in low:
+        return "额度使用率相关"
+    if "delinq" in low or "dpd" in low or "late" in low:
+        return "逾期/违约历史相关"
+    if "inc" in low:
+        return "收入相关"
+    if "bal" in low or "amnt" in low or "loan" in low:
+        return "金额/余额相关"
+    if "acc" in low or "revol" in low:
+        return "账户/循环信用相关"
+    if any(k in low for k in ("total_pymnt", "recover", "collection_recovery",
+                              "last_fico", "out_prncp", "total_rec")):
+        return "还款表现类(泄露,禁止入模)"
+    return ""
+
+
+def feature_catalog_text(catalog_features, max_items: int = 240) -> str:
+    feats = list(catalog_features or [])
+    shown = feats[:max_items]
+    lines = []
+    for f in shown:
+        sem = describe_feature(f)
+        lines.append(f"- {f}" + (f"：{sem}" if sem else ""))
+    if len(feats) > max_items:
+        lines.append(f"...（其余 {len(feats) - max_items} 列从略）")
+    return "\n".join(lines)
 
 
 def feature_select_system() -> str:
     return (
-        "你是 ACRM 的 Feature Select 专家。从给定 feature catalog 中提名候选特征。\n"
+        "你是 ACRM 的 Feature Select 专家。依据「业务要求 + 特征目录及其业务语义」提名候选特征。\n"
         "硬边界：只能「选/筛」已有特征，不能「造」新特征；不得提名任何泄露列。\n"
+        "稳定性/区分度由后续 Feature Filter（依据 IV/PSI）把关，你只负责基于业务语义提名。\n"
         "只输出 JSON，schema：{\"features\": [\"列名\", ...]}。\n"
     )
 
 
-def feature_select_user(state: State, catalog_features) -> str:
-    feats = list(catalog_features or [])
-    preview = ", ".join(feats) if len(feats) <= 300 else ", ".join(feats[:300]) + " ..."
-    return (
-        f"当前漂移状态：KS_oot={state.ks_oot:.3f}, PSI={state.psi_oot:.3f}。\n"
-        f"候选 catalog（共 {len(feats)} 列）：{preview}\n"
-        "请提名你认为对恢复性能且稳定性较好的候选特征 JSON。"
-    )
+def feature_select_user(state: State, catalog_features, biz_req: dict = None) -> str:
+    """FeatureSelect typed input（HR-3）：业务要求（biz req）+ 特征目录业务语义。"""
+    lines = []
+    if biz_req:
+        lines.append("【业务要求 biz req】")
+        if biz_req.get("intent"):
+            lines.append(f"意图：{biz_req['intent']}")
+        if biz_req.get("goal"):
+            lines.append(f"目标：{biz_req['goal']}")
+        if biz_req.get("constraints"):
+            lines.append(f"约束：{biz_req['constraints']}")
+    else:
+        lines.append(f"当前漂移状态：KS_oot={state.ks_oot:.3f}, PSI={state.psi_oot:.3f}。")
+    lines.append("")
+    lines.append(f"【特征目录（共 {len(list(catalog_features or []))} 列，含业务语义）】")
+    lines.append(feature_catalog_text(catalog_features))
+    lines.append("")
+    lines.append("请提名你认为在「稳定优先下恢复性能」最相关的候选特征 JSON。")
+    return "\n".join(lines)
 
 
 def train_strategist_system() -> str:
     return (
-        "你是 ACRM 的 Train Strategist 专家。根据评估反馈给定**语义级**训练意图"
-        "（不吐具体超参数值）。\n"
+        "你是 ACRM 的 Train Strategist 专家。依据「评估反馈（含历次尝试与样本量）」给出"
+        "**语义级**训练意图（不吐具体超参数值）。\n"
         "只输出 JSON，schema：{\"strategy\": \"" + ' / '.join(STRATEGY_ENUM) + "\"}。\n"
         "语义：base=默认；high_regularization=抗过拟合/优先泛化；"
-        "generalization=中度正则压低 Gap；more_capacity=更强拟合（仅护栏允许时）。\n"
+        "generalization=中度正则压低 Gap；more_capacity=更强拟合（仅护栏允许、且样本充足时）。\n"
     )
 
 
-def train_strategist_user(state: State, feedback: str = "") -> str:
+def train_strategist_user(state: State, feedback: str = "", prior_attempts=None,
+                          sample_sizes: dict = None, feature_count: int = None) -> str:
+    """TrainStrategist typed input（HR-3）：Eval. feedback（含纵向尝试历史 + 样本量）。"""
     lines = [f"当前状态：KS_train={state.ks_train:.3f}, KS_oot={state.ks_oot:.3f}, "
              f"Gap={state.gap:.3f}, PSI={state.psi_oot:.3f}。"]
+    if feature_count is not None:
+        lines.append(f"当前特征数：{feature_count}。")
+    if sample_sizes:
+        lines.append(f"样本量：{sample_sizes}。")
+    if prior_attempts:
+        lines.append("历次训练策略尝试及效果（避免重复无效策略）：")
+        for a in prior_attempts[-6:]:
+            lines.append(
+                f"- strategy={a.get('strategy')}: KS_train={_f(a.get('ks_train'))}, "
+                f"KS_oot={_f(a.get('ks_oot'))}, Gap={_f(a.get('gap'))}, PSI={_f(a.get('psi_oot'))}")
     if feedback:
         lines.append(f"上一轮评估反馈：{feedback}")
     lines.append("请输出语义训练策略 JSON。")
     return "\n".join(lines)
 
 
+def _f(v) -> str:
+    try:
+        return f"{float(v):.3f}"
+    except (TypeError, ValueError):
+        return "?"
+
+
 def explanation_system() -> str:
     return (
-        "你是 ACRM 的 Explanation 专家。把结构化指标报告提炼成自然语言状态 s_t"
+        "你是 ACRM 的 Explanation 专家。把结构化指标报告（含 SHAP 特征贡献）提炼成自然语言状态 s_t"
         "（只输出 s_t 的自然语言描述，不要输出完整三元组、不要输出 JSON）。\n"
     )
 
 
-def explanation_user(report: MetricReport) -> str:
+def explanation_user(report: MetricReport, shap: dict = None) -> str:
     r = report
     psi_feats = r.psi_features or {}
     top_psi = sorted(psi_feats.items(), key=lambda kv: -kv[1])[:5]
     psi_desc = ", ".join(f"{k}={v:.2f}" for k, v in top_psi) if top_psi else "无"
-    return (
+    lines = [
         f"指标报告：KS_train={r.ks_train:.3f}, KS_oot={r.ks_oot:.3f}, "
-        f"PSI_oot={r.psi_oot:.3f}, Gap={r.gap:.3f}, AUC_oot={r.auc_oot:.4f}。\n"
-        f"逐特征 PSI(top5)：{psi_desc}。\n"
-        f"样本量：{r.sample_sizes}。\n"
-        "请用自然语言总结当前模型健康状态 s_t。"
-    )
+        f"PSI_oot={r.psi_oot:.3f}, Gap={r.gap:.3f}, AUC_oot={r.auc_oot:.4f}。",
+        f"逐特征 PSI(top5)：{psi_desc}。",
+        f"样本量：{r.sample_sizes}。",
+    ]
+    if shap:
+        top_shap = sorted(shap.items(), key=lambda kv: -kv[1].get("mean_abs", 0.0))[:5]
+        desc = ", ".join(
+            f"{k}(|SHAP|={v.get('mean_abs', 0):.3f},方向={'正向' if v.get('mean_signed', 0) >= 0 else '负向'})"
+            for k, v in top_shap)
+        lines.append(f"SHAP 特征贡献(top5)：{desc}。")
+    lines.append("请用自然语言总结当前模型健康状态 s_t。")
+    return "\n".join(lines)

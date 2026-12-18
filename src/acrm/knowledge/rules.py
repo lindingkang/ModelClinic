@@ -38,11 +38,13 @@ def _collect_feature_names(config: dict) -> list:
 
 
 def _feature_set(config: dict, ctx: dict) -> list:
-    """确定需要做 PSI 校验的特征集合。"""
-    names = _collect_feature_names(config)
-    if names:
-        return names
-    return list(ctx.get("current_features", []) or [])
+    """确定需要做 PSI 校验的特征集合。
+
+    HR-2：Plan 只承载「计划显式提出的特征」；不再回退到“当前全部特征”。否则一条
+    不含产物的路由计划（如 TrainStrategist）会被当前特征池里的高 PSI 列误伤。
+    产物的 PSI 由 FeatureFilter（确定性）与终止态校验负责。
+    """
+    return _collect_feature_names(config)
 
 
 def _check_feature_psi(plan, ctx, cfg) -> list:
