@@ -83,22 +83,31 @@ class DataSelectAgent(Specialist):
         }
         spec = parse_cohort_spec(data, fallback)
 
-        old_size = len(context.get("train_df", pool_df))
+        old_df = context.get("train_df", pool_df)
+        old_size = len(old_df)
         try:
             new_df = cohort.interpret(spec, pool_df, cutoff,
                                       max_obs_window_days=cfg.max_obs_window_days)
-        except GuardrailViolation as gv:
-            # 理论上 fusion 已拦截；这里兜底抛回给 orchestrator 审计
-            new_df = pool_df
-            spec = {"obs_window": None, "perf_window": None, "cohort_filter": None}
+        except GuardrailViolation:
+            # 理论上 fusion 已拦截；这里兜底，保持上一个 cohort
+            new_df = old_df
+            spec = context.get("cohort_spec") or fallback
         except Exception:
-            new_df = pool_df
-            spec = {"obs_window": None, "perf_window": None, "cohort_filter": None}
+            new_df = old_df
+            spec = context.get("cohort_spec") or fallback
 
         if len(new_df) == 0:
             # 空 cohort 不合法（护栏 MIN_SAMPLE 会拦，但先回退避免下游训练崩溃）
-            new_df = pool_df
-            spec = fallback
+            new_df = old_df
+            spec = context.get("cohort_spec") or fallback
+        else:
+            # 最小样本护栏：好/坏样本低于下限的新 cohort 直接拒绝，避免把可用训练集砍废。
+            if "y" in new_df.columns:
+                good = int((new_df["y"] == 0).sum())
+                bad = int((new_df["y"] == 1).sum())
+                if good < cfg.min_sample_per_segment or bad < cfg.min_sample_per_segment:
+                    new_df = old_df
+                    spec = context.get("cohort_spec") or fallback
 
         context["train_df"] = new_df
         context["cohort_spec"] = spec

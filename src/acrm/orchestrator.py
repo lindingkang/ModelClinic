@@ -221,6 +221,37 @@ class Orchestrator:
                                   and self.scenario.best_of_n > 1),
         }
 
+    def _produce_plan(self, state: State):
+        """生成单步计划；实验模式下，若 LLM 在未达标时想 Terminate，则再提示其继续。
+
+        `ScenarioConfig.continue_on_unmet_terminate=True` 时启用（默认关闭，保持论文语义
+        ——允许转人工）。最多重提示 REPROMPT_MAX 次，仍坚持终止则照常终止。
+        """
+        terminate_hint = ("目标 KS 与护栏尚未同时达成，禁止此时 Terminate；"
+                          "请给出下一步可执行的专家动作（DataSelect/FeatureSelect/"
+                          "FeatureFilter/TrainStrategist/ModelEval/Explanation 之一）。")
+        retries = 0
+        while True:
+            extra = [terminate_hint] if retries else None
+
+            def _fn(s, r, _extra=extra):
+                msgs = list(r or [])
+                if _extra:
+                    msgs += _extra
+                return self._generate_plan(s, msgs or None)
+
+            plan = fusion.generate_then_validate(state, self._fusion_ctx(), _fn)
+            if plan.action != AgentType.TERMINATE:
+                return plan
+            gk = self.check_guardrails(state)
+            tm = self.target_met(state)
+            if ((gk and tm)
+                    or not getattr(self.scenario, "continue_on_unmet_terminate", False)
+                    or retries >= settings.REPROMPT_MAX):
+                return plan
+            retries += 1
+            print(f"  未达标但 LLM 想终止 → 再提示继续（第 {retries} 次）", flush=True)
+
     def _generate_plan(self, state: State, retry_msgs=None):
         """Orchestrator_fn：组装三流 prompt，调 LLM，解析为 Plan。
 
@@ -595,7 +626,7 @@ class Orchestrator:
                   flush=True)
             self.last_bon_candidates = []
             try:
-                plan = fusion.generate_then_validate(state, self._fusion_ctx(), self._generate_plan)
+                plan = self._produce_plan(state)
             except fusion.FusionFailed as fe:
                 state.flags["guardrails_ok"] = False
                 state.flags["target_met"] = False

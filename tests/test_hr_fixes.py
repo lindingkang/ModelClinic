@@ -16,7 +16,8 @@ from src.acrm.types import (State, Action, Outcome, Step, Trajectory, Plan,
 from src.acrm.orchestrator import Orchestrator
 from src.acrm.llm import prompts
 from src.acrm.llm.client import extract_json
-from src.acrm.agents.feature_select import FeatureSelectAgent
+from src.acrm.agents.feature_select import FeatureSelectAgent, ensure_min_features
+from src.acrm.agents.data_select import DataSelectAgent
 from src.acrm.models import lgbm
 from src.acrm.memory.index import MultiViewEmbedder, MemoryIndex
 from src.acrm.knowledge.retrieval import RetrievalStream
@@ -143,8 +144,10 @@ def test_hr2_specialist_decides_artifact_from_typed_input():
         "biz_req": {"intent": "恢复 KS", "goal": "稳定优先", "constraints": "禁泄露"},
     }
     out = FeatureSelectAgent(client=_FakeClient()).execute(ctx)
-    assert ctx["nominated_features"] == ["f1"]   # 专家自行提名
-    assert ctx["feature_cols"] == ["f1"]
+    feats = ctx["nominated_features"]
+    assert "f1" in feats                          # 专家自行提名（含 LLM 返回）
+    assert len(feats) >= 1                        # 小 catalog 无法凑满 min，但不会丢提名
+    assert ctx["feature_cols"] == feats
     assert out.diagnostic_flags.get("feature_selected") is True
 
 
@@ -279,6 +282,70 @@ def test_hr7_default_tmax_at_least_6(monkeypatch):
 # ---------------------------------------------------------------------------
 # HR-6：多视图编码 + 晚期融合（不使用 scenario_id，避免标签泄漏）
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 长跑前的稳定性修复：FeatureSelect 防欠拟合 / DataSelect 最小样本护栏 / 禁止提前终止
+# ---------------------------------------------------------------------------
+def test_feature_select_min_features_guard():
+    catalog = ["a", "b", "c", "d", "e", "total_pymnt"]
+    out = ensure_min_features(["a"], ["a", "b"], catalog, 4)
+    assert len(out) >= 4
+    assert out[:2] == ["a", "b"]          # 保留上一个可用特征集
+    assert "total_pymnt" not in out       # 泄露列剔除
+
+
+def test_data_select_rejects_too_small_cohort():
+    n = 100
+    df = pd.DataFrame({
+        "issue_d": pd.to_datetime("2015-01-01") + pd.to_timedelta(np.arange(n), unit="D"),
+        "annual_inc": np.arange(n, dtype=float),
+        "y": [0, 1] * (n // 2),
+    })
+    cfg = ScenarioConfig(max_obs_window_days=1460, min_sample_per_segment=30)
+    ctx = {
+        "cfg": cfg, "state": None, "pool_df": df, "cutoff": "2015-04-20",
+        "train_df": df,
+        "cohort_spec": {"obs_window": 1460, "perf_window": None, "cohort_filter": None},
+        "config": {"obs_window": 1460,
+                   "cohort_filter": {"op": "lt", "field": "annual_inc", "value": 5}},
+    }
+    DataSelectAgent().execute(ctx)          # 新 cohort 仅 5 行 → 应被拒
+    assert len(ctx["train_df"]) == n        # 保留原训练集，未被砍废
+
+
+def test_continue_on_unmet_terminate():
+    class C:
+        def __init__(self):
+            self.n = 0
+
+        def chat_record(self, messages, **kw):
+            self.n += 1
+            return {"content": json.dumps({"action": "Terminate", "intent": "done"}),
+                    "raw_response": {}, "model": "fake", "model_switched": False}
+
+        def chat(self, messages, **kw):
+            return "{}"
+
+    def _orch(flag):
+        sc = ScenarioConfig(target_ks=1.0, continue_on_unmet_terminate=flag,
+                            use_retrieval=False, use_alignment=False, best_of_n=1,
+                            psi_threshold=0.10, min_sample_per_segment=1)
+        o = Orchestrator(scenario=sc,
+                         trigger=DriftTrigger(ks_base=0.4, ks_trigger=0.3, delta=0.1),
+                         client=C())
+        o.context = {"report": MetricReport(sample_sizes={"good": 500, "bad": 500}),
+                     "psi_features": {}, "current_features": []}
+        return o
+
+    o_on = _orch(True)
+    plan = o_on._produce_plan(State(ks_oot=0.3, psi_oot=0.05))
+    assert plan.action is AgentType.TERMINATE
+    assert o_on.client.n >= 2               # 未达标时重提示继续
+
+    o_off = _orch(False)
+    o_off._produce_plan(State(ks_oot=0.3, psi_oot=0.05))
+    assert o_off.client.n == 1              # 默认不干预，允许转人工
+
+
 def test_hr6_multiview_no_scenario_leak_and_late_fusion():
     emb = MultiViewEmbedder()
     base = dict(ks_train=0.4, ks_oot=0.3, psi_oot=0.05, gap=0.1,

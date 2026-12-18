@@ -53,6 +53,8 @@ def build_scenario(event, tmax=None, best_of_n=None, **overrides) -> ScenarioCon
         target_ks=profile.get("target_ks", event.get("target_ks")),
         protected_segments=list(profile.get("protected_segments", []) or []),
         target_ks_recovery_min=profile.get("target_ks_recovery_min", settings.TARGET_KS_RECOVERY_MIN),
+        continue_on_unmet_terminate=profile.get(
+            "continue_on_unmet_terminate", settings.CONTINUE_ON_UNMET_TERMINATE),
         best_of_n=int(best_of_n if best_of_n is not None else profile.get("best_of_n", settings.BEST_OF_N)),
         align_weights=tuple(profile.get("align_weights", settings.ALIGN_WEIGHTS)),
         iv_weak_threshold=profile.get("iv_weak_threshold", settings.IV_WEAK_THRESHOLD),

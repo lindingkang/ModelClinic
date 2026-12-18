@@ -103,6 +103,14 @@ TARGET_KS_RECOVERY_MIN = float(os.getenv("TARGET_KS_RECOVERY_MIN", "0.0"))
 # HR-7：preliminary（数据/特征步后的便宜重评估）限制树数量，权威指标由正式训练给出。
 PRELIM_ESTIMATORS = int(os.getenv("PRELIM_ESTIMATORS", "80"))
 
+# 实验控制：目标未达成时，是否禁止 LLM 提前 Terminate（改为再提示继续），
+# 以便用较大 tmax 观察闭环能否逐步逼近严格收敛。默认关闭（保持论文语义：允许转人工）。
+CONTINUE_ON_UNMET_TERMINATE = os.getenv("CONTINUE_ON_UNMET_TERMINATE", "0") not in (
+    "", "0", "false", "False")
+
+# FeatureSelect 自决提名时的最小特征数（防止 LLM 输出不可解析时回退成极少特征致欠拟合）。
+FEATURE_SELECT_MIN = int(os.getenv("FEATURE_SELECT_MIN", "12"))
+
 # per-scenario 覆盖（FR-7 / 论文 Appendix D 可配置护栏）
 SCENARIO_PROFILES: dict = {}
 

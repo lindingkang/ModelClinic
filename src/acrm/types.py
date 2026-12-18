@@ -178,6 +178,8 @@ class ScenarioConfig:
     protected_segments: list = field(default_factory=list)
     # 兼容保留（HR-8 起不再作收敛闸门）。
     target_ks_recovery_min: float = 0.0
+    # 实验控制：未达标时禁止 LLM 提前终止（改为再提示继续），以便观察闭环收敛。
+    continue_on_unmet_terminate: bool = False
     best_of_n: int = 3
     align_weights: tuple = (1.0, 2.0, 1.5)
     iv_weak_threshold: float = 0.02

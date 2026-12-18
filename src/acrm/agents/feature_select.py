@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from config import settings
 from src.acrm.agents.base import Specialist
 from src.acrm.types import Outcome
 from src.acrm.data.leakage import is_leakage
@@ -44,6 +45,27 @@ def parse_feature_list(data, catalog_features, min_keep: int = 1) -> list:
     return catalog[:max(1, min_keep)]
 
 
+def ensure_min_features(feats, prev, catalog, min_features: int) -> list:
+    """确保候选集至少 min_features 个（纯函数，可单测）。
+
+    优先保留 LLM 提名 + 上一个可用特征集（避免把已工作的特征集推倒重来），
+    不足再从 catalog 顺序补齐；始终剔除泄露列与非 catalog 列。
+    """
+    catalog = list(catalog or [])
+    catalog_set = set(catalog)
+    merged = []
+    for f in list(feats or []) + list(prev or []):
+        if f in catalog_set and f not in merged and not is_leakage(f):
+            merged.append(f)
+    if len(merged) < min_features:
+        for f in catalog:
+            if len(merged) >= min_features:
+                break
+            if f not in merged and not is_leakage(f):
+                merged.append(f)
+    return merged
+
+
 class FeatureSelectAgent(Specialist):
     """FR-2：从 catalog 提名候选特征，写入 context['nominated_features']。"""
 
@@ -54,6 +76,11 @@ class FeatureSelectAgent(Specialist):
         # 兼容：config 显式给出 features 时作为 hint；生产流程由本专家按 biz req 自行提名（HR-2/HR-3）。
         pre_conf = config.get("features")
         biz_req = context.get("biz_req")
+        prev = [f for f in (context.get("feature_cols") or catalog_features)
+                if f in set(catalog_features)]
+        min_features = int(getattr(context.get("cfg"), "feature_select_min",
+                                   settings.FEATURE_SELECT_MIN)
+                           or settings.FEATURE_SELECT_MIN)
 
         if isinstance(pre_conf, (list, tuple)) and pre_conf:
             feats = parse_feature_list({"features": list(pre_conf)}, catalog_features)
@@ -64,9 +91,11 @@ class FeatureSelectAgent(Specialist):
                     {"role": "user",
                      "content": prompts.feature_select_user(state, catalog_features, biz_req)},
                 ])
-                feats = parse_feature_list(extract_json(raw), catalog_features)
+                parsed = parse_feature_list(extract_json(raw), catalog_features)
             except Exception:
-                feats = catalog_features
+                parsed = []
+            # 防欠拟合：LLM 输出不可解析/过少时，沿用上一个可用特征集并补足到 min_features。
+            feats = ensure_min_features(parsed, prev, catalog_features, min_features)
 
         context["nominated_features"] = feats
         # 提名即落地为当前特征集（供后续 FeatureFilter/TrainStrategist 使用，避免空转）
