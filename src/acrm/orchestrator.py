@@ -175,10 +175,10 @@ class Orchestrator:
             return
         feature_cols = list(self.context.get("feature_cols") or self.catalog_features or [])
         strategy = self.context.get("strategy", "base")
-        # HR-7：preliminary 用便宜档（限制树数量），权威指标由 TrainStrategist 正式训练给出。
+        # HR-7：preliminary 必须与 TrainStrategist 用**同一训练口径**（同树预算/同策略），
+        # 否则 fast(80树) 与正式(500树) 的 gap 差异会误导决策（见 docs/长跑分析）。
         model, _ = lgbm.train(train_df, feature_cols, "y",
-                              valid_df=self.context.get("valid_df"), strategy=strategy,
-                              fast=True)
+                              valid_df=self.context.get("valid_df"), strategy=strategy)
         report = compute_metrics(model, train_df, oot_df, feature_cols)
         if self.context.get("valid_df") is not None:
             report.sample_sizes["valid"] = len(self.context["valid_df"])
