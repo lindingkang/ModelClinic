@@ -8,20 +8,21 @@ cd "$(dirname "$0")/.." || exit 1
 mkdir -p logs/.suite
 
 STEPS="${STEPS:-ablation}"
-TARGET_KS="${TARGET_KS:-none}"
 MAX_RESTARTS="${MAX_RESTARTS:-10}"
 SCENARIO="${SCENARIO:-mild_stable_0}"
+SCENARIO_TMAX="${SCENARIO_TMAX:-80}"
+CONVERGE_TMAX="${CONVERGE_TMAX:-40}"
 SUBSET="${SUBSET:-50000}"
 TMAX="${TMAX:-8}"
 
 log() { echo "[supervise] $(date '+%F %T') $*" >> logs/.suite/supervisor.log; }
 
-log "start steps=$STEPS target_ks=$TARGET_KS tmax=$TMAX max_restarts=$MAX_RESTARTS"
+log "start steps=$STEPS tmax=$TMAX scenario_tmax=$SCENARIO_TMAX converge_tmax=$CONVERGE_TMAX max_restarts=$MAX_RESTARTS"
 for i in $(seq 1 "$MAX_RESTARTS"); do
   log "attempt $i"
   python3 -m experiments.run_suite \
       --steps "$STEPS" --scenario "$SCENARIO" --subset "$SUBSET" \
-      --target-ks "$TARGET_KS" --tmax "$TMAX" --retries 3 \
+      --tmax "$TMAX" --scenario-tmax "$SCENARIO_TMAX" --converge-tmax "$CONVERGE_TMAX" --retries 3 \
       >> logs/.suite/suite.log 2>&1
   code=$?
   if [ "$code" -eq 0 ]; then

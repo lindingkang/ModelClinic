@@ -1,15 +1,21 @@
 """可断点续跑 + 自动重试的实验套件（防终端中断 / 崩溃）。
 
 设计要点：
-- **断点**：每个 step 成功后写 `logs/.suite/<step>.json` 哨兵；重跑时自动跳过（--force 可强制）。
+- **断点**：每个 step / 每个场景成功后写 `logs/.suite/<key>.json` 哨兵；重跑自动跳过（--force）。
 - **重试**：每个 step 内建指数退避重试（--retries，默认 3）。
 - **互斥**：`logs/.suite/lock` 文件锁，避免重复启动。
 - **原子写**：哨兵/摘要先写临时文件再 rename。
 - 配合 `experiments/supervise.sh` 使用：进程级硬崩溃时由 supervisor 从断点重启。
 
+steps：
+- `scenarios`：三个漂移事件（structural_0 / behavioral_0 / mild_stable_0），
+  论文目标（事件 ks_base），高 tmax + 未达标禁止提前终止。
+- `converge`：同三事件，目标改为可达的 ks_trigger，验证能否真正收敛。
+- `ablation`：四档消融（HPO-Only / Rules / +Retrieval / Full）。
+
 用法：
-    python3 -m experiments.run_suite --steps ablation,refresh --target-ks 0.31
-    python3 -m experiments.run_suite --steps ablation --force
+    python3 -m experiments.run_suite --steps scenarios,converge,ablation
+    STEPS=scenarios,converge,ablation setsid bash experiments/supervise.sh >/dev/null 2>&1 &
 """
 from __future__ import annotations
 
@@ -29,6 +35,8 @@ sys.path.insert(0, str(ROOT))
 
 from config import settings  # noqa: E402
 
+EVENTS = ["structural_0", "behavioral_0", "mild_stable_0"]
+
 
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -41,12 +49,12 @@ def _atomic_write(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def _sentinel(state_dir: Path, step: str) -> Path:
-    return state_dir / f"{step}.json"
+def _sentinel(state_dir: Path, key: str) -> Path:
+    return state_dir / f"{key}.json"
 
 
-def _load_done(state_dir: Path, step: str) -> dict | None:
-    p = _sentinel(state_dir, step)
+def _load_done(state_dir: Path, key: str) -> dict | None:
+    p = _sentinel(state_dir, key)
     if not p.exists():
         return None
     try:
@@ -55,9 +63,9 @@ def _load_done(state_dir: Path, step: str) -> dict | None:
         return None
 
 
-def _mark_done(state_dir: Path, step: str, summary: dict) -> None:
-    payload = {"step": step, "finished_at": _now(), "summary": summary}
-    _atomic_write(_sentinel(state_dir, step),
+def _mark_done(state_dir: Path, key: str, summary: dict) -> None:
+    payload = {"step": key, "finished_at": _now(), "summary": summary}
+    _atomic_write(_sentinel(state_dir, key),
                   json.dumps(payload, ensure_ascii=False, indent=2))
 
 
@@ -75,39 +83,26 @@ def _acquire_lock(state_dir: Path):
     return fh
 
 
-def step_ablation(args) -> dict:
-    cmd = [sys.executable, "-m", "experiments.run_ablation",
-           "--scenario", args.scenario, "--subset", str(args.subset),
-           "--tmax", str(args.tmax), "--best-of-n", str(args.best_of_n)]
-    if args.target_ks is not None:
-        cmd += ["--target-ks", str(args.target_ks)]
-    if args.continue_on_unmet:
-        cmd.append("--continue-on-unmet")
-    print(f"[{_now()}] run: {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, cwd=str(ROOT), check=True)
-    p = ROOT / "docs" / "ablation_results.json"
-    out = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-    return {"target_ks": args.target_ks, "rows": [
-        {k: r.get(k) for k in ("name", "rounds", "result", "ks_oot", "psi_oot",
-                               "gap", "first_target_round", "best_round", "actions")}
-        for r in out.get("rows", [])]}
-
-
-def step_refresh(args) -> dict:
+def _run_scenario(event_id: str, target_ks: float, tmax: int, tag: str,
+                  args) -> dict:
     from experiments import _common
     from src.acrm.orchestrator import Orchestrator
 
+    key = f"{tag}_{event_id}"
+    done = _load_done(args.state_dir, key)
+    if done and not args.force:
+        print(f"[{_now()}] 跳过 {key}（{done.get('finished_at')}）", flush=True)
+        return done.get("summary", {})
+
     events = _common.load_events()
-    event = _common.find_event(events, args.scenario)
-    print(f"[{_now()}] prepare_data subset={args.subset}", flush=True)
+    event = _common.find_event(events, event_id)
+    print(f"[{_now()}] === {key} target_ks={target_ks} tmax={tmax} ===", flush=True)
     frame, fcols, tw, ow = _common.prepare_data(
         event, train_subset=args.subset, oot_subset=max(args.subset // 2, 400))
-    sc = _common.build_scenario(event, tmax=args.refresh_tmax,
-                                best_of_n=args.best_of_n)
-    sc.scenario_id = f"suite_{args.scenario}"
+    sc = _common.build_scenario(event, tmax=tmax, best_of_n=args.best_of_n)
+    sc.scenario_id = key
     sc.continue_on_unmet_terminate = True
-    if args.target_ks is not None:
-        sc.target_ks = float(args.target_ks)
+    sc.target_ks = float(target_ks)
     orch = Orchestrator(scenario=sc, trigger=_common.build_trigger(event),
                         frame=frame, catalog_features=fcols,
                         train_window=tw, oot_window=ow)
@@ -115,35 +110,77 @@ def step_refresh(args) -> dict:
     traj = orch.run()
     r = orch.best_report
     out = {
+        "event": event_id,
+        "tag": tag,
         "result": traj.result.value,
         "rounds": len(traj.steps),
         "elapsed_s": round(time.time() - t0, 1),
         "target_ks": sc.target_ks,
+        "ks_trigger": event.get("ks_trigger"),
+        "ks_base": event.get("ks_base"),
         "ks_oot": None if r is None else r.ks_oot,
         "ks_train": None if r is None else r.ks_train,
         "psi_oot": None if r is None else r.psi_oot,
         "gap": None if r is None else r.gap,
+        "actions": [st.action.agent.value for st in traj.steps],
     }
-    _atomic_write(ROOT / "logs" / ".suite" / "refresh_summary.json",
-                  json.dumps(out, ensure_ascii=False, indent=2))
+    _mark_done(args.state_dir, key, out)
     print(f"[{_now()}] SUMMARY " + json.dumps(out, ensure_ascii=False), flush=True)
     return out
 
 
-STEPS = {"ablation": step_ablation, "refresh": step_refresh}
+def step_scenarios(args) -> dict:
+    out = {}
+    for eid in EVENTS:
+        from experiments import _common
+        ev = _common.find_event(_common.load_events(), eid)
+        out[eid] = _run_scenario(eid, float(ev.get("ks_base")), args.scenario_tmax,
+                                  "paper", args)
+    return out
+
+
+def step_converge(args) -> dict:
+    out = {}
+    for eid in EVENTS:
+        from experiments import _common
+        ev = _common.find_event(_common.load_events(), eid)
+        out[eid] = _run_scenario(eid, float(ev.get("ks_trigger")), args.converge_tmax,
+                                  "converge", args)
+    return out
+
+
+def step_ablation(args) -> dict:
+    cmd = [sys.executable, "-m", "experiments.run_ablation",
+           "--scenario", args.scenario, "--subset", str(args.subset),
+           "--tmax", str(args.tmax), "--best-of-n", str(args.best_of_n)]
+    if args.continue_on_unmet:
+        cmd.append("--continue-on-unmet")
+    print(f"[{_now()}] run: {' '.join(cmd)}", flush=True)
+    subprocess.run(cmd, cwd=str(ROOT), check=True)
+    p = ROOT / "docs" / "ablation_results.json"
+    out = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    return {"target_ks": None, "rows": [
+        {k: r.get(k) for k in ("name", "rounds", "result", "ks_oot", "psi_oot",
+                               "gap", "first_target_round", "best_round", "actions")}
+        for r in out.get("rows", [])]}
+
+
+STEPS = {"scenarios": step_scenarios, "converge": step_converge,
+         "ablation": step_ablation}
 
 
 def parse_args():
     p = argparse.ArgumentParser(description="可断点续跑的实验套件")
-    p.add_argument("--steps", default="ablation",
-                   help="逗号分隔：ablation,refresh")
+    p.add_argument("--steps", default="scenarios,converge,ablation",
+                   help="逗号分隔：scenarios,converge,ablation")
     p.add_argument("--scenario", default="mild_stable_0")
     p.add_argument("--subset", type=int, default=50000)
     p.add_argument("--tmax", type=int, default=8)
-    p.add_argument("--refresh-tmax", type=int, default=25)
+    p.add_argument("--scenario-tmax", type=int, default=80,
+                   help="三场景论文目标的轮次上限（不限轮次≈80）")
+    p.add_argument("--converge-tmax", type=int, default=40,
+                   help="可达目标收敛测试的轮次上限")
     p.add_argument("--best-of-n", type=int, default=1)
-    p.add_argument("--target-ks", type=str, default="none",
-                   help="覆盖目标 OOT KS；none=沿用 HR-8 默认（事件 ks_base）")
     p.add_argument("--continue-on-unmet", action="store_true")
     p.add_argument("--retries", type=int, default=3)
     p.add_argument("--backoff", type=float, default=15.0)
@@ -154,8 +191,6 @@ def parse_args():
 
 def main() -> int:
     args = parse_args()
-    raw = str(args.target_ks).strip().lower()
-    args.target_ks = None if raw in ("", "none", "null") else float(raw)
     lock = _acquire_lock(args.state_dir)
     if lock is None:
         return 0
@@ -165,11 +200,7 @@ def main() -> int:
         if step not in STEPS:
             print(f"[{_now()}] 未知 step: {step}", flush=True)
             return 2
-        done = _load_done(args.state_dir, step)
-        if done and not args.force:
-            print(f"[{_now()}] 跳过已完成 step={step}（{done.get('finished_at')}）",
-                  flush=True)
-            continue
+        # 注意：scenarios/converge 内部按场景断点，step 哨兵仅代表全部完成。
         fn = STEPS[step]
         for attempt in range(1, args.retries + 1):
             try:
