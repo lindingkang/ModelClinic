@@ -73,12 +73,12 @@ def predict(model, df, feature_cols) -> np.ndarray:
     return model.predict_proba(df[feature_cols])[:, 1]
 
 
-def shap_contributions(model, df, feature_cols, max_features: int = 20) -> dict:
+def shap_contributions(model, df, feature_cols, max_features: int | None = 20) -> dict:
     """LightGBM 原生 SHAP 贡献（HR-3：Explanation 的 typed input）。
 
     使用 `pred_contrib=True`（等价 TreeSHAP，无需额外 shap 依赖）。
-    返回 {feature: {"mean_abs": float, "mean_signed": float}}，按 mean_abs 降序取前 `max_features`。
-    失败时返回 {}（不阻断主流程）。
+    返回 {feature: {"mean_abs": float, "mean_signed": float}}，按 mean_abs 降序取前 `max_features`；
+    `max_features=None` 时返回全部（FeatureSelect 需要全量 SHAP）。失败时返回 {}（不阻断主流程）。
     """
     try:
         iters = getattr(model, "best_iteration_", None)
@@ -98,5 +98,7 @@ def shap_contributions(model, df, feature_cols, max_features: int = 20) -> dict:
             "mean_abs": float(np.mean(np.abs(col))),
             "mean_signed": float(np.mean(col)),
         }
+    if max_features is None:
+        return dict(sorted(out.items(), key=lambda kv: -kv[1]["mean_abs"]))
     top = sorted(out.items(), key=lambda kv: -kv[1]["mean_abs"])[:max_features]
     return dict(top)

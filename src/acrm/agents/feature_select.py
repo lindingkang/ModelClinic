@@ -66,45 +66,118 @@ def ensure_min_features(feats, prev, catalog, min_features: int) -> list:
     return merged
 
 
+def parse_feature_delta(data, current, catalog):
+    """解析增量 JSON `{drop, add}` → (新特征集, 规范化后的 delta)。
+
+    - drop 只能来自 current；add 只能来自 catalog 且不在 current；均剔除泄露列。
+    - 非 dict / 字段缺失 → 不做改动（返回 current）。
+    """
+    current = list(current or [])
+    catalog_set = set(catalog or [])
+    current_set = set(current)
+    if not isinstance(data, dict):
+        return current, {"drop": [], "add": []}
+
+    def _as_list(v):
+        if isinstance(v, str):
+            return [v]
+        if isinstance(v, (list, tuple)):
+            return list(v)
+        return []
+
+    drop, seen = [], set()
+    for n in _as_list(data.get("drop")):
+        n = str(n).strip()
+        if n and n in current_set and n not in seen and not is_leakage(n):
+            seen.add(n)
+            drop.append(n)
+    add = []
+    for n in _as_list(data.get("add")):
+        n = str(n).strip()
+        if (n and n in catalog_set and n not in current_set
+                and n not in seen and not is_leakage(n)):
+            seen.add(n)
+            add.append(n)
+
+    drop_set = set(drop)
+    new = [f for f in current if f not in drop_set] + add
+    return new, {"drop": drop, "add": add}
+
+
+def deterministic_shortlist(current, shap, max_features: int, min_features: int):
+    """LLM 不可用时的确定性兜底：按 mean|SHAP| 保留至多 max_features 个。
+
+    仅当当前特征数超过上限时生效；保持原顺序输出，并返回被移除列表。
+    """
+    feats = list(current or [])
+    keep_n = max(int(min_features), int(max_features))
+    if not feats or not shap or len(feats) <= keep_n:
+        return feats, {"drop": [], "add": []}
+    ranked = sorted(feats, key=lambda f: -float((shap.get(f) or {}).get("mean_abs", 0.0)))
+    keep = set(ranked[:keep_n])
+    new = [f for f in feats if f in keep]
+    dropped = [f for f in feats if f not in keep]
+    return new, {"drop": dropped, "add": []}
+
+
 class FeatureSelectAgent(Specialist):
     """FR-2：从 catalog 提名候选特征，写入 context['nominated_features']。"""
 
     def execute(self, context: dict) -> Outcome:
         state = context.get("state")
         catalog_features = list(context.get("catalog_features", []) or [])
+        catalog_set = set(catalog_features)
         config = context.get("config", {}) or {}
-        # 兼容：config 显式给出 features 时作为 hint；生产流程由本专家按 biz req 自行提名（HR-2/HR-3）。
-        pre_conf = config.get("features")
+        # 当前模型实际使用的特征 = 上一个可用特征集（第 1 轮为整个 catalog）。
+        current = [f for f in (context.get("feature_cols") or catalog_features)
+                   if f in catalog_set]
+        shap = context.get("shap") or {}
         biz_req = context.get("biz_req")
-        prev = [f for f in (context.get("feature_cols") or catalog_features)
-                if f in set(catalog_features)]
         min_features = int(getattr(context.get("cfg"), "feature_select_min",
                                    settings.FEATURE_SELECT_MIN)
                            or settings.FEATURE_SELECT_MIN)
 
+        max_features = int(getattr(settings, "FEATURE_SELECT_MAX", 60) or 60)
+        # 兼容：config 显式给出 features 时作为「全量指定」hint。
+        pre_conf = config.get("features")
         if isinstance(pre_conf, (list, tuple)) and pre_conf:
             feats = parse_feature_list({"features": list(pre_conf)}, catalog_features)
+            delta = {"drop": [], "add": []}
         else:
+            # 推理模型在 183 维大提示词下会把 token 预算耗在 reasoning 上（空 content）。
+            # 先用 |SHAP| 确定性截断到候选池上限，再让 LLM 在小池内做增删。
+            pool, pre_delta = deterministic_shortlist(
+                current, shap, max_features, min_features)
             try:
                 raw = self._llm().chat([
                     {"role": "system", "content": prompts.feature_select_system()},
                     {"role": "user",
-                     "content": prompts.feature_select_user(state, catalog_features, biz_req)},
+                     "content": prompts.feature_select_user(
+                         state, catalog_features, biz_req,
+                         current_features=pool, shap=shap)},
                 ])
-                parsed = parse_feature_list(extract_json(raw), catalog_features)
+                feats, delta = parse_feature_delta(
+                    extract_json(raw), pool, catalog_features)
             except Exception:
-                parsed = []
-            # 防欠拟合：LLM 输出不可解析/过少时，沿用上一个可用特征集并补足到 min_features。
-            feats = ensure_min_features(parsed, prev, catalog_features, min_features)
+                # LLM 空 content / 解析失败 → 保留确定性候选池（仍会真正降维）。
+                feats, delta = list(pool), {"drop": [], "add": []}
+            # 合并「确定性预截断」与「LLM 增量」，审计完整 drop/add。
+            delta = {"drop": list(pre_delta["drop"]) + list(delta["drop"]),
+                     "add": list(delta["add"])}
+
+        # 防欠拟合：仅在低于下限时，从「未被 drop 的 catalog」确定性补齐。
+        allowed = [f for f in catalog_features if f not in set(delta["drop"])]
+        feats = ensure_min_features(feats, [], allowed, min_features)
 
         context["nominated_features"] = feats
-        # 提名即落地为当前特征集（供后续 FeatureFilter/TrainStrategist 使用，避免空转）
         context["feature_cols"] = feats
-        old = len(context.get("feature_cols", []) or [])
-        detail = f"FeatureSelect: 提名 {len(feats)} 个候选特征。"
+        detail = (f"FeatureSelect: 移除 {len(delta['drop'])} / 新增 {len(delta['add'])} "
+                  f"→ 现 {len(feats)} 个特征。")
         return Outcome(
-            updated_metrics={"nominated_features": feats},
+            updated_metrics={"nominated_features": feats,
+                             "dropped_features": delta["drop"],
+                             "added_features": delta["add"]},
             diagnostic_flags={"feature_selected": True},
-            feature_count_delta=len(feats) - old,
+            feature_count_delta=len(feats) - len(current),
             detail=detail,
         )

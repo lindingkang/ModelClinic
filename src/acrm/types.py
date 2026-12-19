@@ -167,7 +167,7 @@ class ScenarioConfig:
 
     scenario_id: str = ""
     psi_threshold: float = 0.10            # 模型级(部署)PSI 硬阈值（TargetMet 用）
-    feature_psi_threshold: float = 0.20    # 特征级 PSI 阈值（FeatureFilter/RuleStream 用，ADR-9）
+    feature_psi_threshold: float = 0.25    # 特征级 PSI 阈值（FeatureFilter/RuleStream 用，ADR-9）
     max_obs_window_days: int = 90
     min_sample_per_segment: int = 200
     delta_trigger: float = 0.03
@@ -182,7 +182,7 @@ class ScenarioConfig:
     continue_on_unmet_terminate: bool = False
     best_of_n: int = 3
     align_weights: tuple = (1.0, 2.0, 1.5)
-    iv_weak_threshold: float = 0.02
+    iv_weak_threshold: float = 0.0     # 0=不因 IV 硬过滤（IV 仅作排序/报告）
     # 流开关（消融用，FR-22）
     use_rules: bool = True
     use_retrieval: bool = True

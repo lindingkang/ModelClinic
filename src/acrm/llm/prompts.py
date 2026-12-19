@@ -252,15 +252,31 @@ def feature_catalog_text(catalog_features, max_items: int = 240) -> str:
 
 def feature_select_system() -> str:
     return (
-        "你是 ACRM 的 Feature Select 专家。依据「业务要求 + 特征目录及其业务语义」提名候选特征。\n"
+        "你是 ACRM 的 Feature Select 专家。基于「业务要求 + 当前模型特征(含 SHAP) + 全量特征目录」"
+        "对当前特征集做**增量调整**。\n"
         "硬边界：只能「选/筛」已有特征，不能「造」新特征；不得提名任何泄露列。\n"
-        "稳定性/区分度由后续 Feature Filter（依据 IV/PSI）把关，你只负责基于业务语义提名。\n"
-        "只输出 JSON，schema：{\"features\": [\"列名\", ...]}。\n"
+        "稳定性由后续 Feature Filter（依据 PSI）把关；你负责结合业务语义 + SHAP 做取舍。\n"
+        "只输出 JSON（**增量，不要全量**）：\n"
+        '{"drop": ["当前模型里要移除的列", ...], "add": ["目录里尚未使用、要新增的列", ...]}\n'
+        "规则：\n"
+        "- drop 只能来自「当前模型特征」；add 只能来自「全量目录中未使用」的特征。\n"
+        "- 目标：稳定性优先下提升 OOT 泛化；优先移除 SHAP 低/冗余/高漂移特征，谨慎新增。\n"
+        '- 若无需调整，输出 {"drop": [], "add": []}。\n'
     )
 
 
-def feature_select_user(state: State, catalog_features, biz_req: dict = None) -> str:
-    """FeatureSelect typed input（HR-3）：业务要求（biz req）+ 特征目录业务语义。"""
+def feature_select_user(state: State, catalog_features, biz_req: dict = None,
+                        current_features=None, shap: dict = None) -> str:
+    """FeatureSelect typed input（HR-3）：业务要求 + 特征目录（[使用中] 附 SHAP）。
+
+    为避免推理模型 token 预算被超长 prompt 吃光而返回空 content，这里**只列一次**
+    特征目录（不单独重复当前特征），[使用中] 的特征附 mean|SHAP| 与业务语义。
+    """
+    catalog = list(catalog_features or [])
+    current = list(current_features or [])
+    used = set(current)
+    shap = shap or {}
+    total = sum(float((v or {}).get("mean_abs", 0.0)) for v in shap.values())
     lines = []
     if biz_req:
         lines.append("【业务要求 biz req】")
@@ -273,10 +289,25 @@ def feature_select_user(state: State, catalog_features, biz_req: dict = None) ->
     else:
         lines.append(f"当前漂移状态：KS_oot={state.ks_oot:.3f}, PSI={state.psi_oot:.3f}。")
     lines.append("")
-    lines.append(f"【特征目录（共 {len(list(catalog_features or []))} 列，含业务语义）】")
-    lines.append(feature_catalog_text(catalog_features))
+    lines.append(f"【特征目录（共 {len(catalog)} 列；[使用中] 为当前模型已用，附 mean|SHAP|）】")
+    seen = set()
+    # 使用中的特征按 |SHAP| 降序排在前面（便于模型识别低贡献项）
+    for f in sorted(current, key=lambda x: -float((shap.get(x) or {}).get("mean_abs", 0.0))):
+        v = shap.get(f)
+        sem = describe_feature(f)
+        val = (f"mean|SHAP|={float(v.get('mean_abs', 0.0)):.4f}"
+               f"（带符号={float(v.get('mean_signed', 0.0)):+.4f}）") if v else "SHAP 不可用"
+        lines.append(f"- [使用中] {f}：{val}" + (f"；{sem}" if sem else ""))
+        seen.add(f)
+    for f in catalog:
+        if f in seen:
+            continue
+        sem = describe_feature(f)
+        lines.append(f"- {f}" + (f"；{sem}" if sem else ""))
     lines.append("")
-    lines.append("请提名你认为在「稳定优先下恢复性能」最相关的候选特征 JSON。")
+    lines.append(f"【SHAP 汇总】当前特征数={len(current)}；SHAP 总和（Σ mean|SHAP|）={total:.4f}")
+    lines.append("")
+    lines.append('请输出**增量** JSON：{"drop": [...], "add": [...]}（不要全量）。')
     return "\n".join(lines)
 
 

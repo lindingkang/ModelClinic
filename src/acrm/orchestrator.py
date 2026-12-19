@@ -54,6 +54,7 @@ class Orchestrator:
         self.last_llm_response = None
         self.last_llm_content = None
         self.last_model_switched = False
+        self.last_model_used = settings.LLM_MODEL
 
         # best 追踪（用于跑满 Tmax / 转人工时返回最优模型）
         self.best_report = None
@@ -280,6 +281,7 @@ class Orchestrator:
         self.last_llm_response = rec.get("raw_response")
         self.last_llm_content = rec.get("content", "")
         self.last_model_switched = rec.get("model_switched", False)
+        self.last_model_used = rec.get("model", self.last_model_used)
 
         data = extract_json(self.last_llm_content)
         if not isinstance(data, dict):
@@ -503,10 +505,13 @@ class Orchestrator:
         self._refresh_typed_inputs(state)
         self.context["biz_req"] = dict(self.context.get("biz_req", {}))
         self.context["biz_req"]["intent"] = action.intent or ""
-        if action.agent == AgentType.EXPLANATION:
+        # FeatureSelect 需要「当前全量特征」的 SHAP 做增删取舍；Explanation 只需 Top-K。
+        if action.agent == AgentType.FEATURE_SELECT:
+            self.context["shap"] = self._compute_shap(max_features=None)
+        elif action.agent == AgentType.EXPLANATION:
             self.context["shap"] = self._compute_shap()
 
-    def _compute_shap(self) -> dict:
+    def _compute_shap(self, max_features: int | None = 20) -> dict:
         model = self.context.get("model")
         train_df = self.context.get("train_df")
         feature_cols = list(self.context.get("feature_cols", []) or [])
@@ -514,7 +519,8 @@ class Orchestrator:
             return {}
         try:
             from src.acrm.models import lgbm
-            return lgbm.shap_contributions(model, train_df, feature_cols)
+            return lgbm.shap_contributions(model, train_df, feature_cols,
+                                           max_features=max_features)
         except Exception:
             return {}
 
@@ -674,6 +680,7 @@ class Orchestrator:
                 llm_response=self.last_llm_response,
                 violations=[],
                 model_switched=self.last_model_switched,
+                model_used=self.last_model_used,
                 extra={"best_of_n_candidates": self.last_bon_candidates} if self.last_bon_candidates else None,
             )
 

@@ -50,7 +50,7 @@ def _redact_deep(obj):
 
 def persist_round(scenario_id, round_t, state, action, outcome,
                   llm_request=None, llm_response=None, violations=None,
-                  model_switched=False, logs_dir=None, extra=None) -> Path:
+                  model_switched=False, model_used=None, logs_dir=None, extra=None) -> Path:
     """每轮审计落盘（唯一入口），返回写入的路径。"""
     logs_dir = Path(logs_dir) if logs_dir else Path(settings.LOGS_DIR)
     sid_dir = logs_dir / str(scenario_id)
@@ -67,6 +67,7 @@ def persist_round(scenario_id, round_t, state, action, outcome,
         "llm_response": _redact_deep(llm_response),
         "violations": _redact_deep([to_dict(v) for v in (violations or [])]),
         "model_switched": bool(model_switched),
+        "model_used": model_used,
     }
     if extra:
         record["extra"] = _redact_deep(extra)

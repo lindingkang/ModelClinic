@@ -21,17 +21,20 @@ LLM_BASE_URL = os.getenv("LLM_API_BASE_URL", "https://api.scnet.cn/api/llm/v1")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_API_MODEL", "GLM-5.3-Flash")
 
-# 备用模型：DeepSeek-V4.1-Flash-1017-Event（额度用完 GLM 后切换）
+# 备用模型：DeepSeek-V4.1-Flash-1017-Event（默认**不启用**，确保始终用 GLM；
+# 如确需额度兜底，显式设置 LLM_ALLOW_FALLBACK=1）。
 LLM_DS_BASE_URL = os.getenv("LLM_DS_BASE_URL", LLM_BASE_URL)
 LLM_DS_API_KEY = os.getenv("LLM_DS_API_KEY", "")
 LLM_DS_MODEL = os.getenv("LLM_DS_MODEL", "DeepSeek-V4.1-Flash-1017-Event")
+LLM_ALLOW_FALLBACK = os.getenv("LLM_ALLOW_FALLBACK", "0") not in (
+    "", "0", "false", "False")
 
 # 推理模型（GLM-5.3-Flash 会先吐 reasoning_content），必须给足 token 预算
-LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "4096"))
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "8192"))
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.0"))
 # HR-5：best-of-N 开启时的候选采样温度（>0 才可能产生不同候选）。
 LLM_CANDIDATE_TEMPERATURE = float(os.getenv("LLM_CANDIDATE_TEMPERATURE", "0.8"))
-LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "180"))
+LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "300"))
 
 
 # ---------- 数据 ----------
@@ -88,15 +91,18 @@ REPROMPT_MAX = int(os.getenv("REPROMPT_MAX", "2"))    # re-prompt 上限
 KS_DECAY_DELTA = float(os.getenv("KS_DECAY_DELTA", "0.03"))   # 刷新触发阈值（ADR-1）
 TMAX = int(os.getenv("TMAX", "10"))                   # 主循环最大轮数
 PSI_THRESHOLD = float(os.getenv("PSI_THRESHOLD", "0.10"))     # 模型级(部署)PSI 硬阈值
-# ADR-9：特征级 PSI 阈值与模型级分离。Lending Club 的利率(int_rate)随宏观漂移约 0.16，
-# 而模型打分 PSI 仅 0.014（稳定），故特征级阈值放宽到 0.20，避免误删强预测特征。
-FEATURE_PSI_THRESHOLD = float(os.getenv("FEATURE_PSI_THRESHOLD", "0.20"))
+# ADR-9：特征级 PSI 阈值与模型级分离。按业界常用 PSI 分档：
+#   <0.10 稳定；0.10~0.25 中等（保留观察）；>=0.25 不稳定（剔除）。
+# Lending Club 的 int_rate 随宏观漂移约 0.16，属中等，不应误删。
+FEATURE_PSI_THRESHOLD = float(os.getenv("FEATURE_PSI_THRESHOLD", "0.25"))
 # ADR-7：Lending Club 贷款数据的「观察窗口」= 训练集覆盖的放款时间跨度（天）。
 # 论文的 90 天上限针对高频交易日数据；LC 贷款天然切 1~4 年，故放宽到 1460 天。
 # PSI<0.10 仍为最核心硬约束。MAX_OBS_WINDOW_DAYS 仅作「窗口上限」判定，可被 per-scenario 覆盖。
 MAX_OBS_WINDOW_DAYS = int(os.getenv("MAX_OBS_WINDOW_DAYS", "1460"))  # 观察窗口上限（ADR-7）
 MIN_SAMPLE_PER_SEGMENT = int(os.getenv("MIN_SAMPLE_PER_SEGMENT", "200"))  # 最小分段样本
-IV_WEAK_THRESHOLD = float(os.getenv("IV_WEAK_THRESHOLD", "0.02"))  # 弱 IV 剔除阈值
+# IV 仅作「排序/报告」用途，不再作为硬过滤（否则会把 183 维砍到 ~30，令 FeatureSelect 失效）。
+# 置 0 表示「不因 IV 剔除」；如需极弱特征兜底，可设 0.005（IV 可忽略级）。
+IV_WEAK_THRESHOLD = float(os.getenv("IV_WEAK_THRESHOLD", "0.0"))
 # BUG-3：目标恢复门限（target_ks_recovery_min）支持 env/config 配置。
 TARGET_KS_RECOVERY_MIN = float(os.getenv("TARGET_KS_RECOVERY_MIN", "0.0"))
 
@@ -110,6 +116,8 @@ CONTINUE_ON_UNMET_TERMINATE = os.getenv("CONTINUE_ON_UNMET_TERMINATE", "0") not 
 
 # FeatureSelect 自决提名时的最小特征数（防止 LLM 输出不可解析时回退成极少特征致欠拟合）。
 FEATURE_SELECT_MIN = int(os.getenv("FEATURE_SELECT_MIN", "12"))
+# FeatureSelect 的确定性兜底上限：LLM 不可用且当前特征过多时，按 |SHAP| 保留至多该数量。
+FEATURE_SELECT_MAX = int(os.getenv("FEATURE_SELECT_MAX", "60"))
 
 # per-scenario 覆盖（FR-7 / 论文 Appendix D 可配置护栏）
 SCENARIO_PROFILES: dict = {}

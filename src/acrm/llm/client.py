@@ -25,6 +25,10 @@ class _RetryableError(Exception):
     """可重试的错误（超时 / 429 / 5xx）。"""
 
 
+class _EmptyContentError(RuntimeError):
+    """模型返回空 content（推理模型 token 预算被 reasoning 吃光的典型症状）。"""
+
+
 def extract_json(text: str):
     """从 LLM 输出文本中宽容提取 JSON（dict）。
 
@@ -134,15 +138,16 @@ class LlmClient:
         last_exc = None
         raw = None
 
-        # 先主模型，额度不足再切备选；每个模型内按 retry 次数重试
-        for (base, key, mdl) in [(self.base_url, self.api_key, self.model),
-                                 (self.ds_base_url, self.ds_api_key, self.ds_model)]:
+        # 先主模型（GLM）；只有显式开启 LLM_ALLOW_FALLBACK 时才在额度错误后切备选（DeepSeek）。
+        candidates = [(self.base_url, self.api_key, self.model)]
+        if (getattr(settings, "LLM_ALLOW_FALLBACK", False)
+                and self.ds_model and self.ds_model != self.model
+                and self.ds_api_key):
+            candidates.append((self.ds_base_url, self.ds_api_key, self.ds_model))
+
+        for (base, key, mdl) in candidates:
             if done:
                 break
-            if base == self.ds_base_url and mdl == self.ds_model:
-                # 切到备选前先确认有独立 key（避免与主 key 相同导致无限切）
-                if key == self.api_key and mdl == self.model:
-                    break
             for attempt in range(1, self.retry + 1):
                 try:
                     raw = self._post(base, key, mdl, messages, max_tokens, temperature)
@@ -153,6 +158,12 @@ class LlmClient:
                         # 可能是错误结构
                         self._raise_api_error(data)
                     content = self._parse_content(data)
+                    if not str(content).strip():
+                        # 推理模型常见：reasoning 占满 token，正文为空。快速失败，
+                        # 由上层（如 FeatureSelect）走确定性兜底，避免静默空转。
+                        raise _EmptyContentError(
+                            f"{mdl} 返回空 content（reasoning 可能耗尽 LLM_MAX_TOKENS="
+                            f"{self.max_tokens}）")
                     self.model_used = mdl
                     self.model_switched = (mdl != self.model)
                     self.last_record = {

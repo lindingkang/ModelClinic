@@ -49,7 +49,7 @@ class _FakeClient:
             return json.dumps({"obs_window": 300, "perf_window": None,
                                "cohort_filter": None})
         if "Feature Select" in sys_txt:
-            return json.dumps({"features": ["f1"]})
+            return json.dumps({"drop": ["f2"], "add": []})
         return "ok"
 
 
@@ -363,3 +363,62 @@ def test_hr6_multiview_no_scenario_leak_and_late_fusion():
     hits = idx.search(va, k=2)
     assert hits[0][0] in ("a", "b")
     assert hits[0][1] >= hits[1][1]
+
+
+# ---------------------------------------------------------------------------
+# FeatureSelect 增量语义（drop/add）+ 当前特征 SHAP + FeatureFilter 放松
+# ---------------------------------------------------------------------------
+def test_feature_select_delta_drop_add():
+    from src.acrm.agents.feature_select import parse_feature_delta
+    new, delta = parse_feature_delta(
+        {"drop": ["a", "x"], "add": ["d", "a"]},
+        current=["a", "b", "c"], catalog=["a", "b", "c", "d", "total_pymnt"])
+    assert delta["drop"] == ["a"]           # x 不在 current → 忽略
+    assert delta["add"] == ["d"]            # a 已在 current、total_pymnt 泄露 → 忽略
+    assert new == ["b", "c", "d"]
+
+
+def test_feature_select_delta_no_full_passthrough():
+    # 关键：只 drop 2 个就应真的少 2 个，而不是把整个 catalog 并回来
+    from src.acrm.agents.feature_select import parse_feature_delta
+    catalog = [f"f{i}" for i in range(100)]
+    new, delta = parse_feature_delta(
+        {"drop": ["f0", "f1"], "add": []}, list(catalog), catalog)
+    assert len(new) == 98
+    assert "f0" not in new and "f1" not in new
+
+
+def test_feature_select_prompt_includes_shap_and_used_mark():
+    s = State(ks_oot=0.3, psi_oot=0.05)
+    txt = prompts.feature_select_user(
+        s, ["fico_range_low", "int_rate"], {"intent": "恢复 KS"},
+        current_features=["fico_range_low"],
+        shap={"fico_range_low": {"mean_abs": 0.12, "mean_signed": -0.03}})
+    assert "mean|SHAP|=0.1200" in txt
+    assert "SHAP 总和" in txt
+    assert "[使用中] fico_range_low" in txt
+    assert "int_rate" in txt
+
+
+def test_shap_contributions_all_features():
+    df = _frame(80)
+    model, _ = lgbm.train(df, ["f1", "f2"], "y", strategy="base", fast=True)
+    shap = lgbm.shap_contributions(model, df, ["f1", "f2"], max_features=None)
+    assert set(shap) == {"f1", "f2"}
+
+
+def test_llm_fallback_disabled_by_default(monkeypatch):
+    from src.acrm.llm import client as client_mod
+    monkeypatch.setattr(settings, "LLM_ALLOW_FALLBACK", False)
+    c = client_mod.LlmClient(base_url="http://x", api_key="k", model="GLM",
+                             ds_base_url="http://y", ds_api_key="d", ds_model="DS")
+    calls = []
+
+    def boom(base, key, mdl, *a, **k):
+        calls.append(mdl)
+        raise client_mod._QuotaError("quota")
+
+    monkeypatch.setattr(c, "_post", boom)
+    with pytest.raises(Exception):
+        c.chat_record([{"role": "user", "content": "x"}])
+    assert calls == ["GLM"]                 # 未切 DeepSeek
