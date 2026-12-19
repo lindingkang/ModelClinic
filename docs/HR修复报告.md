@@ -83,3 +83,35 @@ python3 -m pytest tests/ -q
 python3 -m experiments.run_refresh --scenario mild_stable_0 --subset 50000 --tmax 8 --best-of-n 1
 python3 -m experiments.run_ablation --scenario mild_stable_0 --subset 50000 --tmax 8 --best-of-n 1
 ```
+
+## 六、真实长跑结果与进一步修复（2026-12-19）
+
+真实 LLM（GLM-5.3-Flash）端到端已跑通（token 充足），`mild_stable_0` / subset 50000。
+
+### 6.1 新发现并修复：preliminary 与正式训练口径不一致
+- 现象：`_refit_and_eval` 用 `fast=True`（80 树），TrainStrategist 用正式（500 树）；
+  同策略下 gap 分别为 0.026 vs 0.140，编排器误判"欠拟合"→ `more_capacity`，OOT 0.309→0.291 自激震荡。
+- 修复：preliminary 改用**同一正式训练口径**（去掉 fast）。修复后各步指标可比，震荡消失。
+
+### 6.2 收敛结果
+| 实验 | 目标 | 结果 | 轮数 | KS_oot | PSI | Gap |
+|---|---|---|---|---|---|---|
+| realistic（旧口径） | 0.315 | HUMAN_HANDOVER | 9 | 0.308 | 0.022 | 0.026 |
+| strict（旧口径） | 0.391 | HUMAN_HANDOVER | 10 | 0.315 | 0.015 | 0.032 |
+| **t310（修复后）** | **0.31** | **CONVERGED** | **1** | **0.311** | **0.009** | 0.175 |
+| t315（修复后） | 0.315 | HUMAN_HANDOVER | 24 | 0.309 | 0.014 | 0.140 |
+
+- **结论**：达到数据可达目标（0.31）可**严格收敛**（guardrails ∧ KS_oot≥target），第 1 轮即达成。
+- 0.315 略高于 LC 天花板（≈0.312–0.314）→ 无法稳定越过；0.391 在 LC 上不可达（HR-8 已声明）。
+
+### 6.3 消融（tmax=3，忠实复跑）
+- hpo_only 0.312/0.009/0.272；三档 agent 终值均 0.309/0.014/0.140。
+- 三档**动作路径不同**（rules_only: TrainStrategist→FeatureSelect→FeatureFilter；
+  rules_retrieval: FeatureFilter→TrainStrategist×2；full: FeatureFilter→TrainStrategist→ModelEval），
+  但最终收敛到同一 `high_regularization` 模型 → 终值相同。属数据/模型容量限制，非消融失效。
+- 报告已新增"轨迹差异"表；消融支持 `--target-ks` 指定可达目标。
+
+### 6.4 防中断 / 断点续跑
+- `experiments/run_suite.py`：哨兵断点、指数退避重试、文件锁、原子写。
+- `experiments/supervise.sh`：进程级看门狗，崩溃/中断后从断点重启；配合 `setsid` 脱离终端。
+- 详见 `docs/中断诊断与复跑机制.md`。

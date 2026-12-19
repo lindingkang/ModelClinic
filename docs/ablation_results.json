@@ -12,8 +12,17 @@
     },
     {
       "name": "rules_only",
-      "rounds": 8,
+      "rounds": 3,
       "result": "TMAX_EXCEEDED",
+      "actions": [
+        "TrainStrategist",
+        "FeatureSelect",
+        "FeatureFilter"
+      ],
+      "best_ks_oot": 0.3113587330493419,
+      "best_round": 2,
+      "target_ks": 0.3911,
+      "first_target_round": null,
       "ks_train": 0.44877660050206336,
       "ks_oot": 0.3090914455000153,
       "psi_oot": 0.013728071795964214,
@@ -23,8 +32,17 @@
     },
     {
       "name": "rules_retrieval",
-      "rounds": 8,
+      "rounds": 3,
       "result": "TMAX_EXCEEDED",
+      "actions": [
+        "FeatureFilter",
+        "TrainStrategist",
+        "TrainStrategist"
+      ],
+      "best_ks_oot": 0.3090914455000153,
+      "best_round": 3,
+      "target_ks": 0.3911,
+      "first_target_round": null,
       "ks_train": 0.44877660050206336,
       "ks_oot": 0.3090914455000153,
       "psi_oot": 0.013728071795964214,
@@ -34,8 +52,17 @@
     },
     {
       "name": "full",
-      "rounds": 8,
+      "rounds": 3,
       "result": "TMAX_EXCEEDED",
+      "actions": [
+        "FeatureFilter",
+        "TrainStrategist",
+        "ModelEval"
+      ],
+      "best_ks_oot": 0.3090914455000153,
+      "best_round": 3,
+      "target_ks": 0.3911,
+      "first_target_round": null,
       "ks_train": 0.44877660050206336,
       "ks_oot": 0.3090914455000153,
       "psi_oot": 0.013728071795964214,
