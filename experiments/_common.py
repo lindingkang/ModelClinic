@@ -123,29 +123,53 @@ def _stratified_sample(df, n, seed=42):
     return pd.concat([g, b]).sample(frac=1.0, random_state=seed).reset_index(drop=True)
 
 
-def run_hpo_only(train_df, oot_df, feature_cols, seed=42):
+def split_oot_df(oot_df, val_frac=None, min_split=None):
+    """v8：OOT 时间切分公共助手（run_ablation 等非编排器路径复用）。
+
+    返回 (val_df, test_df|None, meta)；样本不足/单类时折叠回全量 val。
+    """
+    val_frac = float(settings.OOT_VAL_FRAC if val_frac is None else val_frac)
+    min_split = int(settings.OOT_MIN_SPLIT if min_split is None else min_split)
+    meta = {"val_frac": val_frac, "test_available": False}
+    if oot_df is None or len(oot_df) < 2 * min_split or "issue_d" not in oot_df.columns:
+        return oot_df, None, meta
+    df = oot_df.sort_values("issue_d", kind="mergesort").reset_index(drop=True)
+    n_val = max(min_split, min(int(round(len(df) * val_frac)), len(df) - min_split))
+    val_df = df.iloc[:n_val].reset_index(drop=True)
+    test_df = df.iloc[n_val:].reset_index(drop=True)
+    if val_df["y"].nunique() < 2 or test_df["y"].nunique() < 2:
+        return oot_df, None, meta
+    meta.update(test_available=True, val_size=len(val_df), test_size=len(test_df))
+    return val_df, test_df, meta
+
+
+def run_hpo_only(train_df, oot_df, feature_cols, seed=42, val_df=None):
     """HPO-Only 档：固定 stale cohort + 原始特征，仅确定性网格超参搜索。
 
     注：本机未装 optuna，用之的是确定性网格（语义意图 -> solver 超参映射），
     等价地位的超参优化替代，已在开发说明标注。
+    v8：提供 val_df 时以 validation KS 选策略（决策口径），禁止用 test 选择。
     """
     from src.acrm.models import lgbm
-    from src.acrm.agents.model_eval import compute_metrics
+    from src.acrm.agents.model_eval import compute_metrics, compute_eval_report
 
     valid_df = None
     if len(train_df) >= 50:
         valid_df = train_df.sample(frac=0.2, random_state=seed)
 
+    decision_df = val_df if (settings.V8_ENABLED and val_df is not None) else oot_df
     best_report = None
     best_ks = -np.inf
     best_strategy = "base"
     for strategy in HPO_STRATEGIES:
         model, _ = lgbm.train(train_df, feature_cols, "y", valid_df=valid_df, strategy=strategy)
-        report = compute_metrics(model, train_df, oot_df, feature_cols)
+        report = compute_eval_report(model, train_df, decision_df, feature_cols,
+                                     eval_name="val")
         if valid_df is not None:
             report.sample_sizes["valid"] = len(valid_df)
-        if report.ks_oot > best_ks:
-            best_ks = report.ks_oot
+        ks_dec = report.ks_val if report.ks_val is not None else report.ks_oot
+        if ks_dec > best_ks:
+            best_ks = ks_dec
             best_report = report
             best_strategy = strategy
 
@@ -156,6 +180,7 @@ def run_hpo_only(train_df, oot_df, feature_cols, seed=42):
         "ks_oot": best_report.ks_oot,
         "psi_oot": best_report.psi_oot,
         "gap": best_report.gap,
+        "ks_val": getattr(best_report, "ks_val", None),
         "strategy": best_strategy,
         "report": best_report,
     }
@@ -177,9 +202,14 @@ def run_orchestrator(event, scenario, trigger, frame, feature_cols,
 
     steps = traj.steps
     actions = [st.action.agent.value for st in steps]
-    ks_track = [float(st.state.ks_oot) for st in steps]
+    # v8：决策口径 = validation（ks_val）；无则回退 ks_oot（legacy）。
+    def _dec(s):
+        v = getattr(s, "ks_val", None)
+        return float(v) if v is not None else float(s.ks_oot)
+    ks_track = [_dec(st.state) for st in steps]
     if report is not None:
-        ks_track.append(float(report.ks_oot))
+        dec_final = getattr(report, "ks_val", None)
+        ks_track.append(float(dec_final) if dec_final is not None else float(report.ks_oot))
     best_ks = max(ks_track) if ks_track else None
     best_round = (ks_track.index(best_ks) + 1) if best_ks is not None else None
     try:
@@ -189,12 +219,14 @@ def run_orchestrator(event, scenario, trigger, frame, feature_cols,
     first_target_round = None
     if target_ks is not None:
         for i in range(len(steps)):
-            post = steps[i + 1].state.ks_oot if i + 1 < len(steps) else (
-                report.ks_oot if report is not None else None)
+            post = _dec(steps[i + 1].state) if i + 1 < len(steps) else (
+                (float(getattr(report, "ks_val")) if getattr(report, "ks_val", None) is not None
+                 else float(report.ks_oot)) if report is not None else None)
             if post is not None and float(post) >= float(target_ks):
                 first_target_round = i + 1
                 break
 
+    final_test = getattr(orch, "test_meta", {}).get("final") or {}
     return {
         "name": scenario.scenario_id,
         "rounds": len(traj.steps),
@@ -208,6 +240,22 @@ def run_orchestrator(event, scenario, trigger, frame, feature_cols,
         "ks_oot": None if report is None else report.ks_oot,
         "psi_oot": None if report is None else report.psi_oot,
         "gap": None if report is None else report.gap,
+        # ---- v8 双口径 ----
+        "ks_val": None if report is None else getattr(report, "ks_val", None),
+        "ks_test": final_test.get("ks_test"),
+        "auc_val": None if report is None else getattr(report, "auc_val", None),
+        "auc_test": final_test.get("auc_test"),
+        "ks_test_calibrated": final_test.get("ks_test_calibrated"),
+        "bad_rate_train": None if report is None else getattr(report, "bad_rate_train", None),
+        "bad_rate_val": None if report is None else getattr(report, "bad_rate_val", None),
+        "bad_rate_test": final_test.get("bad_rate_test"),
+        "rollback_count": getattr(orch, "rollback_count", 0),
+        "rounds_since_best": getattr(orch, "rounds_since_best", 0),
+        "credit": [  # 最近 10 条信用记录摘要
+            {"round": e.round, "action": e.action, "mode": e.mode,
+             "delta_ks_val": e.delta_ks_val, "accepted": e.accepted}
+            for e in getattr(orch, "credit_log", [])[-10:]
+        ],
         # BUG-2：带上 orchestrator 实际重校准后的触发点，供报告层统一「KS 恢复」口径。
         "trigger_ks": None if orch.trigger is None else orch.trigger.ks_trigger,
         "trigger_ks_base": None if orch.trigger is None else orch.trigger.ks_base,

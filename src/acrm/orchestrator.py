@@ -7,13 +7,15 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime
 
 from config import settings
 from src.acrm.types import (State, Action, Outcome, Step, Trajectory, Plan,
                             AgentType, DriftTrigger, ScenarioConfig, TrajectoryResult,
-                            to_dict)
+                            CreditEntry, Recipe, ReweightSpec, CalibrationSpec,
+                            credit_entry_to_dict, recipe_to_dict, to_dict)
 from src.acrm import agents
 from src.acrm.agents import Specialist
 from src.acrm.knowledge import rules, alignment, fusion
@@ -61,6 +63,19 @@ class Orchestrator:
         self.best_state = None
         self.best_score = float("-inf")
 
+        # ---- v8：可信评测 + 最小闭环控制器 ----
+        self.v8_enabled = bool(getattr(settings, "V8_ENABLED", True))
+        self.legacy_actions = bool(getattr(settings, "LEGACY_ACTIONS", False))
+        self.best_snapshot: dict | None = None      # best-on-validation 快照
+        self.credit_log: list = []                  # list[CreditEntry]
+        self.rollback_count = 0
+        self.rounds_since_best = 0
+        self.test_eval_done = False                 # INV-3：test 只评一次
+        self.final_test_report = None               # v8：finalize 的 test MetricReport
+        self.test_meta: dict = {}                   # {val_window, test_window, ...}
+        self.stall_counts: dict = {}                # (action, mode) -> 连续空转次数
+        self.banned_keys: set = set()               # 重复负贡献动作键
+
         # HR-8：事件/生产口径的原始触发信号（用于 TargetMet 目标 KS，避免被重校准污染）
         self._baseline_trigger = None
         # BUG-3：触发时刻的初始 Gap（历史兼容保留，HR-8 起不再作收敛闸门）
@@ -88,14 +103,19 @@ class Orchestrator:
 
         train_df, oot_df = self._split_windows()
 
+        # v8：OOT 时间切分 → validation（决策）+ test（封存，仅 finalize 一次）。
+        val_df, test_df, split_meta = self._split_oot(oot_df)
+        self.test_meta = split_meta
+
         # 基线模型（无 agent、原始特征、base 策略）
         valid_df = None
         if len(train_df) >= 50:
             valid_df = train_df.sample(frac=0.2, random_state=self.seed)
         from src.acrm.models import lgbm
-        from src.acrm.agents.model_eval import compute_metrics
+        from src.acrm.agents.model_eval import compute_eval_report
         model, info = lgbm.train(train_df, cat_features, "y", valid_df=valid_df, strategy="base")
-        report = compute_metrics(model, train_df, oot_df, cat_features)
+        report = compute_eval_report(model, train_df, val_df, cat_features,
+                                     eval_name="val")
         if valid_df is not None:
             report.sample_sizes["valid"] = len(valid_df)
 
@@ -127,6 +147,7 @@ class Orchestrator:
             cohort_size=len(train_df),
             feature_count=len(cat_features),
             flags=flags0,
+            ks_val=report.ks_val,
         )
 
         self.context = {
@@ -137,7 +158,12 @@ class Orchestrator:
             "pool_df": train_df,                  # 训练窗口整体（cohort 过滤前）
             "cutoff": _end_ts(self.train_window),
             "train_df": train_df,
-            "oot_df": oot_df,
+            # v8：决策口径 = validation（context["oot_df"] 统一指向决策集，
+            # 专家/评估代码零改动即获得 val 语义）；test 单独封存。
+            "oot_df": val_df,
+            "val_df": val_df,
+            "test_df": test_df,
+            "split_meta": split_meta,
             "valid_df": valid_df,
             "catalog_features": cat_features,
             "feature_cols": list(cat_features),
@@ -152,23 +178,33 @@ class Orchestrator:
             # HR-3/HR-4 运行期工作记忆：typed inputs 与纵向尝试历史
             "train_attempts": [],
             "shap": {},
+            # v8：recipe 相关字段（快照/回滚的核心）
+            "reweight_spec": ReweightSpec(),
+            "calibration_spec": CalibrationSpec(),
+            "calibrator": None,
+            "sample_weight": None,
+            "prefilter": {},
+            "adapt_mode": "",
         }
         self._refresh_typed_inputs(s0)
         self._record_best(report, s0)
+        self.best_snapshot = self._snapshot()     # v8：基线即初始 best-on-validation
         return s0
 
     def _refit_and_eval(self) -> None:
-        """用当前 cohort/特征/策略重训模型并刷新 MetricReport。
+        """用当前 cohort/特征/策略/权重重训模型并刷新 MetricReport（validation 口径）。
 
         论文中 DataSelect / FeatureFilter 等每个数据或特征动作都会产出 updated metrics
         （"preliminary KS"），本方法承担这一职责：在数据/特征动作后调用。
+        v8：evaluation 集为 validation（context["oot_df"] 已指向决策集）；
+        sample_weight（Adapt/reweight）随重训生效。
         """
         from src.acrm.models import lgbm
-        from src.acrm.agents.model_eval import compute_metrics
+        from src.acrm.agents.model_eval import compute_eval_report
 
         train_df = self.context.get("train_df")
-        oot_df = self.context.get("oot_df")
-        if train_df is None or oot_df is None:
+        eval_df = self.context.get("oot_df")
+        if train_df is None or eval_df is None:
             return
         if len(train_df) < 2 or train_df["y"].nunique() < 2:
             # 空/单一类别 cohort：不训练，置诊断标志（护栏 MIN_SAMPLE 会拦截）
@@ -179,8 +215,10 @@ class Orchestrator:
         # HR-7：preliminary 必须与 TrainStrategist 用**同一训练口径**（同树预算/同策略），
         # 否则 fast(80树) 与正式(500树) 的 gap 差异会误导决策（见 docs/长跑分析）。
         model, _ = lgbm.train(train_df, feature_cols, "y",
-                              valid_df=self.context.get("valid_df"), strategy=strategy)
-        report = compute_metrics(model, train_df, oot_df, feature_cols)
+                              valid_df=self.context.get("valid_df"), strategy=strategy,
+                              sample_weight=self.context.get("sample_weight"))
+        report = compute_eval_report(model, train_df, eval_df, feature_cols,
+                                     eval_name="val")
         if self.context.get("valid_df") is not None:
             report.sample_sizes["valid"] = len(self.context["valid_df"])
         self.context["model"] = model
@@ -189,6 +227,37 @@ class Orchestrator:
         self.context["iv_features"] = report.iv_features
         self.context["sample_sizes"] = report.sample_sizes
         self.context["shap"] = {}
+
+    def _split_oot(self, oot_df):
+        """v8（TRD_v8 §8.1）：OOT 按 issue_d 时间切分 → (val_df, test_df, meta)。
+
+        - 样本不足 / 无 issue_d / 任一集单类 → 折叠回全量 validation（test_available=False）。
+        - 稳定排序（mergesort）保证同日样本顺序确定；val 在前、test 在后。
+        """
+        meta = {"val_frac": float(getattr(settings, "OOT_VAL_FRAC", 0.5)),
+                "test_available": False}
+        if oot_df is None:
+            return None, None, meta
+        if not self.v8_enabled:
+            return oot_df, None, meta
+        n = len(oot_df)
+        min_split = int(getattr(settings, "OOT_MIN_SPLIT", 200))
+        if n < 2 * min_split or "issue_d" not in oot_df.columns:
+            return oot_df, None, meta
+        df = oot_df.sort_values("issue_d", kind="mergesort").reset_index(drop=True)
+        n_val = int(round(n * float(settings.OOT_VAL_FRAC)))
+        n_val = max(min_split, min(n_val, n - min_split))
+        val_df = df.iloc[:n_val].reset_index(drop=True)
+        test_df = df.iloc[n_val:].reset_index(drop=True)
+        if val_df["y"].nunique() < 2 or test_df["y"].nunique() < 2:
+            return oot_df, None, meta
+        meta.update({
+            "test_available": True,
+            "val_size": int(len(val_df)), "test_size": int(len(test_df)),
+            "val_end": str(val_df["issue_d"].max()),
+            "test_start": str(test_df["issue_d"].min()),
+        })
+        return val_df, test_df, meta
 
     def _split_windows(self):
         from src.acrm.data.drift import filter_window
@@ -223,14 +292,14 @@ class Orchestrator:
         }
 
     def _produce_plan(self, state: State):
-        """生成单步计划；实验模式下，若 LLM 在未达标时想 Terminate，则再提示其继续。
+        """生成单步计划（v8：credit 注入 + canonical 化 + 空转/负贡献抑制 + legacy 兜底）。
 
-        `ScenarioConfig.continue_on_unmet_terminate=True` 时启用（默认关闭，保持论文语义
-        ——允许转人工）。最多重提示 REPROMPT_MAX 次，仍坚持终止则照常终止。
+        实验模式下，若 LLM 在未达标时想 Terminate，则再提示其继续
+        （`ScenarioConfig.continue_on_unmet_terminate=True`）。最多重提示 REPROMPT_MAX 次。
         """
         terminate_hint = ("目标 KS 与护栏尚未同时达成，禁止此时 Terminate；"
-                          "请给出下一步可执行的专家动作（DataSelect/FeatureSelect/"
-                          "FeatureFilter/TrainStrategist/ModelEval/Explanation 之一）。")
+                          "请给出下一步可执行的专家动作（FeatureSelect/TrainStrategist/"
+                          "Adapt 之一）。")
         retries = 0
         while True:
             extra = [terminate_hint] if retries else None
@@ -242,16 +311,102 @@ class Orchestrator:
                 return self._generate_plan(s, msgs or None)
 
             plan = fusion.generate_then_validate(state, self._fusion_ctx(), _fn)
-            if plan.action != AgentType.TERMINATE:
-                return plan
-            gk = self.check_guardrails(state)
-            tm = self.target_met(state)
-            if ((gk and tm)
-                    or not getattr(self.scenario, "continue_on_unmet_terminate", False)
-                    or retries >= settings.REPROMPT_MAX):
+
+            # 未达标时禁止提前终止（continue_on_unmet_terminate 语义，HR-8 保持）
+            if plan.action == AgentType.TERMINATE:
+                gk = self.check_guardrails(state)
+                tm = self.target_met(state)
+                if ((gk and tm)
+                        or not getattr(self.scenario, "continue_on_unmet_terminate", False)
+                        or retries >= settings.REPROMPT_MAX):
+                    return plan
+                retries += 1
+                print(f"  未达标但 LLM 想终止 → 再提示继续（第 {retries} 次）", flush=True)
+                continue
+
+            plan = self._canonicalize_plan(plan)
+
+            reason = None
+            plan, reason = self._apply_stall_suppression(plan)
+            if reason is None:
                 return plan
             retries += 1
-            print(f"  未达标但 LLM 想终止 → 再提示继续（第 {retries} 次）", flush=True)
+            if retries > settings.REPROMPT_MAX:
+                fallback = self._fallback_plan(plan, reason)
+                if fallback is not None:
+                    return fallback
+                return plan
+            print(f"  动作被抑制（{reason}）→ 重新提示（第 {retries} 次）", flush=True)
+
+    def _canonicalize_plan(self, plan: Plan) -> Plan:
+        """v8（TRD_v8 §11.2）：旧动作名 → canonical（Adapt / FeatureSelect / 内部）。"""
+        if self.legacy_actions or not self.v8_enabled:
+            return plan
+        if plan.action == AgentType.DATA_SELECT:
+            plan.action = AgentType.ADAPT
+            plan.config = {"mode": "cohort", **{k: v for k, v in (plan.config or {}).items()
+                                                if k != "mode"}}
+        elif plan.action == AgentType.FEATURE_FILTER:
+            plan.action = AgentType.FEATURE_SELECT
+            plan.config = {"mode": "prefilter", **(plan.config or {})}
+        elif plan.action in (AgentType.MODEL_EVAL, AgentType.EXPLANATION):
+            # 内部能力：改为 validation 上的重评估动作（不产生独立空转步的语义）
+            plan.action = AgentType.ADAPT
+            plan.config = {"mode": "calibrate", **(plan.config or {})}
+        return plan
+
+    def _action_mode(self, plan: Plan) -> str:
+        if plan.action == AgentType.ADAPT:
+            return str((plan.config or {}).get("mode") or "cohort")
+        if plan.action == AgentType.FEATURE_SELECT:
+            return str((plan.config or {}).get("mode") or "full")
+        return ""
+
+    def _normalize_params(self, plan: Plan) -> dict:
+        """信用键用的参数白名单（纯函数）。"""
+        cfg = plan.config or {}
+        if plan.action == AgentType.ADAPT:
+            mode = self._action_mode(plan)
+            keys = {"cohort": ("obs_window", "perf_window", "mode"),
+                    "reweight": ("method", "half_life_days", "clip", "mode"),
+                    "calibrate": ("method", "target_prevalence", "threshold", "mode"),
+                    "adapt_train": ("mode",)}.get(mode, ("mode",))
+        elif plan.action == AgentType.TRAIN_STRATEGIST:
+            keys = ("strategy",)
+        elif plan.action == AgentType.FEATURE_SELECT:
+            keys = ("mode",)
+        else:
+            keys = tuple(sorted(cfg.keys()))
+        return {k: cfg[k] for k in keys if k in cfg}
+
+    def _credit_key(self, plan: Plan) -> tuple:
+        return (plan.action.value, self._action_mode(plan),
+                json.dumps(self._normalize_params(plan), sort_keys=True, ensure_ascii=False))
+
+    def _apply_stall_suppression(self, plan: Plan):
+        """确定性抑制（TRD_v8 §7.2）：重复负贡献 → banned；连续空转 → stalled。"""
+        if not self.v8_enabled:
+            return plan, None
+        key = self._credit_key(plan)
+        if key in self.banned_keys:
+            return plan, "repeat_negative"
+        if self.stall_counts.get(key, 0) >= int(getattr(settings, "STALL_PATIENCE", 2)):
+            return plan, "stalled"
+        return plan, None
+
+    def _fallback_plan(self, suppressed: Plan, reason: str):
+        """重提示耗尽后的确定性兜底（TRD_v8 §7.2）。"""
+        mode = self._action_mode(suppressed)
+        if suppressed.action == AgentType.ADAPT and mode in ("reweight", "calibrate"):
+            alt = "calibrate" if mode == "reweight" else "reweight"
+            if self.stall_counts.get((AgentType.ADAPT.value, alt), 0) < int(
+                    getattr(settings, "STALL_PATIENCE", 2)):
+                print(f"  兜底：Adapt(mode={alt})", flush=True)
+                return Plan(action=AgentType.ADAPT, config={"mode": alt},
+                            intent=f"被抑制动作的确定性兜底（{reason}）", reasoning=reason)
+        print(f"  兜底失败 → TrainStrategist(base)", flush=True)
+        return Plan(action=AgentType.TRAIN_STRATEGIST, config={"strategy": "base"},
+                    intent=f"被抑制动作的确定性兜底（{reason}）", reasoning=reason)
 
     def _generate_plan(self, state: State, retry_msgs=None):
         """Orchestrator_fn：组装三流 prompt，调 LLM，解析为 Plan。
@@ -266,11 +421,15 @@ class Orchestrator:
             if stream is not None:
                 few_shot_text = prompts.build_few_shot(stream.retrieve_texts(state))
         history_text = self._history_text()
+        credit_text = self._credit_text()
 
-        system = prompts.orchestrator_system(cfg, include_preference=cfg.use_alignment)
+        system = prompts.orchestrator_system(cfg, include_preference=cfg.use_alignment,
+                                             legacy_actions=self.legacy_actions)
         user = prompts.orchestrator_user(state, retry_msgs=retry_msgs,
                                          few_shot_text=few_shot_text,
-                                         history_text=history_text)
+                                         history_text=history_text,
+                                         credit_text=credit_text,
+                                         legacy_actions=self.legacy_actions)
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": user}]
 
@@ -337,8 +496,9 @@ class Orchestrator:
             action = self.parse_action(plan)
             self.delegate(action)
             if action.agent in (AgentType.DATA_SELECT, AgentType.FEATURE_SELECT,
-                                AgentType.FEATURE_FILTER):
-                self._refit_and_eval()
+                                AgentType.FEATURE_FILTER, AgentType.ADAPT):
+                if action.agent != AgentType.ADAPT or self._action_mode(plan) in ("", "cohort", "reweight"):
+                    self._refit_and_eval()
             report = cloned.get("report")
             if report is None or cloned.get("refit_skipped"):
                 self.last_bon_candidates.append(
@@ -416,6 +576,7 @@ class Orchestrator:
         intent = (plan.intent or "").strip()
         if not intent:
             intent = {
+                AgentType.ADAPT: "adapt_distribution",
                 AgentType.DATA_SELECT: "adjust_cohort",
                 AgentType.FEATURE_SELECT: "select_features",
                 AgentType.FEATURE_FILTER: "filter_features",
@@ -430,6 +591,7 @@ class Orchestrator:
     def _agent_for(self, agent: AgentType) -> Specialist:
         if agent not in self._agents:
             cls = {
+                AgentType.ADAPT: agents.AdaptAgent,
                 AgentType.DATA_SELECT: agents.DataSelectAgent,
                 AgentType.FEATURE_SELECT: agents.FeatureSelectAgent,
                 AgentType.FEATURE_FILTER: agents.FeatureFilterAgent,
@@ -445,8 +607,165 @@ class Orchestrator:
     def delegate(self, action: Action) -> Outcome:
         self.context["config"] = action.config
         self._prepare_typed_inputs(action)
+        # v8：ModelEval / Explanation 内部化（canonical 模式下不再作为独立动作执行）。
+        if (not self.legacy_actions and self.v8_enabled
+                and action.agent in (AgentType.MODEL_EVAL, AgentType.EXPLANATION)):
+            return self._internal_capability_outcome(action)
         specialist = self._agent_for(action.agent)
         return specialist.execute(self.context)
+
+    def _internal_capability_outcome(self, action: Action) -> Outcome:
+        """v8：ModelEval → 内部评估；Explanation → 确定性摘要（不调 LLM）。"""
+        report = self.context.get("report")
+        if action.agent == AgentType.MODEL_EVAL:
+            m = to_dict(report) if report is not None else {}
+            return Outcome(updated_metrics=m, diagnostic_flags={"evaluated": True},
+                           detail="内部评估（v8）：评估已内置于每轮 refit，无独立动作开销。")
+        from src.acrm.agents.explanation import summarize
+        summary = summarize(report)
+        self.context["nl_summary"] = summary
+        return Outcome(diagnostic_flags={"explained": True}, detail=summary)
+
+    # ------------------------------------------------------------------
+    # v8：recipe 快照 / 接受-回滚 / 信用分配 / test 终评（TRD_v8 §5–§8）
+    # ------------------------------------------------------------------
+    def _decision_ks(self, obj) -> float:
+        """决策 KS：validation 优先（ks_val），无则退回 ks_oot（legacy 别名）。"""
+        if obj is None:
+            return 0.0
+        kv = getattr(obj, "ks_val", None)
+        return float(kv) if kv is not None else float(getattr(obj, "ks_oot", 0.0) or 0.0)
+
+    def _current_recipe(self, round_t: int = 0) -> Recipe:
+        rw = self.context.get("reweight_spec") or ReweightSpec()
+        cal = self.context.get("calibration_spec") or CalibrationSpec()
+        return Recipe(
+            recipe_id=f"r{round_t}",
+            round=int(round_t),
+            cohort_spec=dict(self.context.get("cohort_spec") or {}),
+            reweight=rw if isinstance(rw, ReweightSpec) else ReweightSpec(),
+            feature_cols=list(self.context.get("feature_cols") or []),
+            strategy=str(self.context.get("strategy") or "base"),
+            calibration=cal if isinstance(cal, CalibrationSpec) else CalibrationSpec(),
+            prefilter=dict(self.context.get("prefilter") or {}),
+        )
+
+    _SNAPSHOT_FIELDS = ("train_df", "feature_cols", "nominated_features", "strategy",
+                        "cohort_spec", "reweight_spec", "calibration_spec", "calibrator",
+                        "sample_weight", "prefilter", "adapt_mode",
+                        "psi_features", "iv_features", "sample_sizes",
+                        "model", "report")
+
+    def _snapshot(self) -> dict:
+        """快照（TRD_v8 §6.1）：浅引用即可——专家以「替换」方式更新 context 字段。
+
+        注意：`train_attempts` / `state` / `shap` 是纵向日志而非 recipe，**不进入快照**，
+        回滚后保留（供后续轮次 typed input 与审计使用）。
+        """
+        snap = {k: self.context.get(k) for k in self._SNAPSHOT_FIELDS}
+        snap["round"] = getattr(self.context.get("state"), "round", 0)
+        return snap
+
+    def _restore(self, snap: dict | None) -> None:
+        """恢复（TRD_v8 §6.2）：整单恢复，禁止部分回滚；不触发重训（model 在快照内）。"""
+        if not snap:
+            return
+        for k in self._SNAPSHOT_FIELDS:
+            if k in snap:
+                self.context[k] = snap[k]
+        self.context["shap"] = {}
+
+    def _accept_or_rollback(self, plan: Plan, ks_before: float, candidate_state=None):
+        """TRD_v8 §5.3：Δks_val > ACCEPT_DELTA 且护栏通过才接受；否则整单回滚。
+
+        返回 (accepted: bool, delta: float)。
+        """
+        report = self.context.get("report")
+        ks_after = self._decision_ks(report)
+        delta = ks_after - ks_before
+        key = self._credit_key(plan)
+        gk = True
+        if candidate_state is not None:
+            gk = bool(candidate_state.flags.get("guardrails_ok", True))
+        accepted = bool(delta > float(getattr(settings, "ACCEPT_DELTA", 0.002)) and gk)
+        if accepted:
+            self.best_snapshot = self._snapshot()
+            self.rounds_since_best = 0
+            self.stall_counts[key] = 0
+        else:
+            self._restore(self.best_snapshot)
+            self.rollback_count += 1
+            self.rounds_since_best += 1
+            prev = self.stall_counts.get(key, 0)
+            self.stall_counts[key] = prev + 1 if abs(delta) <= float(
+                getattr(settings, "ACCEPT_DELTA", 0.002)) else 0
+        return accepted, delta
+
+    def _record_credit(self, entry: CreditEntry) -> None:
+        limit = int(getattr(settings, "CREDIT_LOG_LIMIT", 200))
+        self.credit_log.append(entry)
+        if len(self.credit_log) > limit:
+            self.credit_log = self.credit_log[-limit:]
+        key = (entry.action, entry.mode,
+               json.dumps(entry.params, sort_keys=True, ensure_ascii=False))
+        if (entry.delta_ks_val <= 0 and not entry.accepted
+                and sum(1 for e in self.credit_log
+                        if (e.action, e.mode, json.dumps(e.params, sort_keys=True,
+                                                         ensure_ascii=False)) == key
+                        and e.delta_ks_val <= 0 and not e.accepted)
+                >= int(getattr(settings, "CREDIT_NEG_THRESHOLD", 2))):
+            self.banned_keys.add(key)
+
+    def _credit_text(self) -> str:
+        if not self.v8_enabled:
+            return ""
+        limit = int(getattr(settings, "CREDIT_PROMPT_LIMIT", 8))
+        return prompts.credit_block(self.credit_log[-limit:])
+
+    def _finalize_test_eval(self):
+        """唯一一次 test 评估（TRD_v8 §8.2，幂等）；best_report 补充双口径字段。"""
+        if self.test_eval_done or not self.v8_enabled:
+            return None
+        self.test_eval_done = True
+        test_df = self.context.get("test_df")
+        train_df = self.context.get("train_df")
+        feature_cols = list(self.context.get("feature_cols") or [])
+        model = (self.best_snapshot or {}).get("model") or self.context.get("model")
+        if test_df is None or model is None or train_df is None or len(test_df) == 0:
+            self.test_meta["final"] = {"available": False}
+            return None
+        from src.acrm.agents.model_eval import compute_eval_report
+        from src.acrm.metrics.ks import calibrated_ks
+        report_test = compute_eval_report(model, train_df, test_df, feature_cols,
+                                          eval_name="test")
+        calibrator = (self.best_snapshot or {}).get("calibrator") or self.context.get("calibrator")
+        from src.acrm.models import lgbm as _lgbm
+        test_scores = _lgbm.predict(model, test_df, feature_cols)
+        report_test.ks_test_calibrated = calibrated_ks(test_scores, test_df["y"].values,
+                                                       calibrator)
+        self.final_test_report = report_test
+        # TRD_v8 §4.4：finalize 后 ks_oot 覆盖为 test 值；报告/审计优先读 ks_val/ks_test。
+        br = self.best_report
+        if br is not None:
+            br.ks_test = report_test.ks_test
+            br.auc_test = report_test.auc_test
+            br.psi_test = report_test.psi_test
+            br.bad_rate_test = report_test.bad_rate_test
+            br.ks_test_calibrated = report_test.ks_test_calibrated
+            br.ks_oot = report_test.ks_test
+        st = self.best_state
+        if st is not None:
+            st.ks_test = report_test.ks_test
+        self.test_meta["final"] = {
+            "available": True,
+            "ks_test": report_test.ks_test,
+            "auc_test": report_test.auc_test,
+            "psi_test": report_test.psi_test,
+            "ks_test_calibrated": report_test.ks_test_calibrated,
+            "bad_rate_test": report_test.bad_rate_test,
+            "test_size": int(len(test_df)),
+        }
+        return report_test
 
     # ---- HR-3：为各专家装配自身 typed input（对齐论文 Table 1 的 Input 列）----
     def _target_ks(self) -> float:
@@ -527,7 +846,7 @@ class Orchestrator:
     # ------------------------------------------------------------------
     # Phase 3 / 4：状态更新 + 双终止
     # ------------------------------------------------------------------
-    def update_state(self, prev: State, outcome: Outcome) -> State:
+    def update_state(self, prev: State, outcome: Outcome, accepted: bool = None) -> State:
         report = self.context.get("report")
         cfg = self.scenario
         if report is not None:
@@ -554,6 +873,13 @@ class Orchestrator:
             cohort_size=len(self.context.get("train_df", [])),
             feature_count=len(feat_cols),
             flags=dict(prev.flags or {}),
+            ks_val=(getattr(report, "ks_val", None)
+                    if report is not None else prev.ks_val),
+            ks_test=prev.ks_test,
+            recipe_id=getattr(prev, "recipe_id", ""),
+            accepted=accepted,
+            rollback_count=getattr(prev, "rollback_count", 0),
+            rounds_since_best=getattr(prev, "rounds_since_best", 0),
         )
         state.flags["ks_delta"] = float(self.trigger.ks_base - state.ks_oot) if self.trigger else 0.0
         nl = self.context.get("nl_summary")
@@ -589,20 +915,27 @@ class Orchestrator:
         return len(v) == 0
 
     def target_met(self, state: State) -> bool:
-        """HR-8：严格对齐论文——TargetMet = OOT KS 达到场景目标 KS。
+        """HR-8：严格对齐论文——TargetMet = 决策集 KS 达到场景目标 KS。
 
+        v8：决策口径 = validation（`_decision_ks`）；`V8_ENABLED=0` 时回退 ks_oot。
         收敛 = `check_guardrails(st) and target_met(st)`（见 run() Phase 4）。
-        - 不使用「过拟合基线 gap」或「相对重校准触发点」作为收敛闸门；
-        - 目标 KS 默认=漂移前基线 `trigger.ks_base`，可由 `ScenarioConfig.target_ks` 覆盖；
-        - `Cgap=|KS_train−KS_oot|` 仅用于 Alignment 偏好评分排序，不作收敛判据。
         """
-        return bool(state.ks_oot >= self._target_ks() - 1e-9)
+        ks = self._decision_ks(state) if self.v8_enabled else float(state.ks_oot or 0.0)
+        return bool(ks >= self._target_ks() - 1e-9)
 
     def _record_best(self, report, state: State) -> None:
         if report is None:
             return
         sc = alignment.score(report, self.trigger.ks_trigger, self.scenario.align_weights)
-        if sc > self.best_score:
+        # v8：validation 评分 + recipe_id tie-break（TRD_v8 §9.2）
+        dec = self._decision_ks(report)
+        prev_dec = self._decision_ks(self.best_report) if self.best_report is not None else -1.0
+        better = dec > prev_dec + 1e-12 or (
+            abs(dec - prev_dec) <= 1e-12
+            and getattr(state, "recipe_id", "") > getattr(self.best_state, "recipe_id", ""))
+        if not self.v8_enabled:
+            better = sc > self.best_score
+        if better:
             self.best_score = sc
             self.best_report = report
             self.best_state = state
@@ -659,21 +992,60 @@ class Orchestrator:
                     self.traj.result = TrajectoryResult.HUMAN_HANDOVER
                 break
 
-            # Phase 2: Action Execution
+            # Phase 2: Action Execution（v8：接受/回滚包裹）
             a_t = self.parse_action(plan)
             print(f"  执行 {a_t.agent.value} …", flush=True)
+            ks_before = self._decision_ks(self.context.get("report"))
             o_t = self.delegate(a_t)
             print(f"  结果: {o_t.detail[:140]}", flush=True)
 
-            # 数据/特征动作之后重拟合+重评估，让状态真正反映本步产出（对齐论文
-            # "每次 DataSelect/FeatureFilter 都给出 preliminary KS" 的闭环）。
-            if a_t.agent in (AgentType.DATA_SELECT, AgentType.FEATURE_SELECT,
-                             AgentType.FEATURE_FILTER):
+            # 数据/特征/适应动作之后重拟合+重评估（对齐论文"每次动作都给出 preliminary KS"）。
+            needs_refit = a_t.agent in (AgentType.DATA_SELECT, AgentType.FEATURE_SELECT,
+                                        AgentType.FEATURE_FILTER)
+            if a_t.agent == AgentType.ADAPT and self._action_mode(plan) in ("cohort", "reweight"):
+                needs_refit = True
+            if needs_refit:
                 self._refit_and_eval()
 
-            # Phase 3: Memory & Update
+            # v8 Phase 3: 接受 / 回滚（先算 candidate state 的护栏）
+            s_candidate = self.update_state(state, o_t)
+            accepted, delta = (True, 0.0)
+            if self.v8_enabled:
+                accepted, delta = self._accept_or_rollback(plan, ks_before, s_candidate)
+            else:
+                # v7 语义：无回滚，但保留 accepted 字段（始终接受）
+                self.best_snapshot = self._snapshot()
+
+            mode = self._action_mode(plan)
+            entry = CreditEntry(
+                round=t,
+                action=a_t.agent.value,
+                mode=mode,
+                params=self._normalize_params(plan),
+                ks_val_before=float(ks_before),
+                ks_val_after=float(self._decision_ks(self.context.get("report"))),
+                delta_ks_val=float(delta),
+                accepted=bool(accepted),
+                rolled_back=bool(not accepted and self.v8_enabled),
+                guardrails_ok=bool(s_candidate.flags.get("guardrails_ok", True)),
+                target_met=bool(s_candidate.flags.get("target_met", False)),
+                model_used=str(self.last_model_used or ""),
+                eval_set="val",
+            )
+            self._record_credit(entry)
+            recipe = self._current_recipe(t)
+            print(f"  credit: Δks_val={entry.delta_ks_val:+.4f}, "
+                  f"accepted={entry.accepted}"
+                  + (f", rollback_count={self.rollback_count}" if not accepted else ""),
+                  flush=True)
+
+            # Phase 4: Memory & Update（回滚后 state 沿用 best 快照的指标）
             step = Step(round=t, state=state, action=a_t, outcome=o_t)
             self.traj.steps.append(step)
+            extra_audit = {"credit": credit_entry_to_dict(entry),
+                           "recipe": recipe_to_dict(recipe)}
+            if self.last_bon_candidates:
+                extra_audit["best_of_n_candidates"] = self.last_bon_candidates
             audit.persist_round(
                 self.scenario.scenario_id, t, state, a_t, o_t,
                 llm_request=self.last_llm_request,
@@ -681,11 +1053,23 @@ class Orchestrator:
                 violations=[],
                 model_switched=self.last_model_switched,
                 model_used=self.last_model_used,
-                extra={"best_of_n_candidates": self.last_bon_candidates} if self.last_bon_candidates else None,
+                extra=extra_audit,
             )
 
-            s_t = self.update_state(state, o_t)
-            print(f"  更新后: KS_train={s_t.ks_train:.3f}, KS_oot={s_t.ks_oot:.3f}, "
+            s_t = s_candidate
+            if not accepted and self.v8_enabled:
+                # 回滚：状态指标恢复 best 快照口径（仅回写关键指标字段）
+                br = self.best_report
+                if br is not None:
+                    s_t.ks_train, s_t.ks_oot = br.ks_train, br.ks_oot
+                    s_t.psi_oot, s_t.gap = br.psi_oot, br.gap
+                    s_t.ks_val = br.ks_val
+                s_t.rollback_count = self.rollback_count
+                s_t.accepted = False
+            if accepted:
+                s_t.recipe_id = recipe.recipe_id
+            s_t.rounds_since_best = self.rounds_since_best
+            print(f"  更新后: KS_train={s_t.ks_train:.3f}, KS_val={self._decision_ks(s_t):.3f}, "
                   f"PSI={s_t.psi_oot:.3f}, gap={s_t.gap:.3f} | "
                   f"guardrails_ok={s_t.flags.get('guardrails_ok')}, "
                   f"target_met={s_t.flags.get('target_met')}", flush=True)
@@ -694,9 +1078,15 @@ class Orchestrator:
             if self.context.get("report") is not None:
                 self._record_best(self.context["report"], s_t)
 
-            # Phase 4: Termination Check
+            # Phase 5: Termination Check（TRD_v8 §5.2 判定优先级）
             if s_t.flags.get("guardrails_ok") and s_t.flags.get("target_met"):
                 self.traj.result = TrajectoryResult.CONVERGED
+                state = s_t
+                break
+            patience = int(getattr(settings, "PATIENCE", 5))
+            if self.v8_enabled and self.rounds_since_best >= patience > 0:
+                self.traj.result = TrajectoryResult.PATIENCE_STOPPED
+                print(f"  patience={patience} 轮无新 best → PATIENCE_STOPPED", flush=True)
                 state = s_t
                 break
 
@@ -706,6 +1096,8 @@ class Orchestrator:
             self.traj.result = (TrajectoryResult.TMAX_EXCEEDED if self.best_report is not None
                                 else TrajectoryResult.HUMAN_HANDOVER)
 
+        # v8：唯一一次 test 评估（幂等），再落盘
+        self._finalize_test_eval()
         self._finalize()
         return self.traj
 
@@ -714,6 +1106,23 @@ class Orchestrator:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         path = settings.LOGS_DIR / self.scenario.scenario_id / f"trajectory_{ts}.json"
         save_trajectory(self.traj, path)
+        # v8：credit 日志与 test 终评结构化落盘（审计即事实，TRD_v8 §13）
+        try:
+            import json as _json
+            sid_dir = settings.LOGS_DIR / self.scenario.scenario_id
+            sid_dir.mkdir(parents=True, exist_ok=True)
+            (sid_dir / "credit.jsonl").write_text(
+                "\n".join(_json.dumps(credit_entry_to_dict(e), ensure_ascii=False)
+                          for e in self.credit_log), encoding="utf-8")
+            final = self.test_meta.get("final")
+            if final is not None:
+                (sid_dir / "final_test_eval.json").write_text(
+                    _json.dumps({"test_eval": final, "split_meta": self.test_meta,
+                                 "rollback_count": self.rollback_count,
+                                 "rounds_since_best": self.rounds_since_best},
+                                ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
         # HR-4：会话结束，经 MemoryManager（唯一写入口）蒸馏长期 SAO 并持久化索引。
         if self.scenario.use_retrieval and self.traj.steps:
             try:
@@ -814,6 +1223,11 @@ def _coerce_agent(name) -> AgentType:
         return name
     s = str(name or "").strip().lower()
     mapping = {
+        "adapt": AgentType.ADAPT,
+        "adapt_reweight": AgentType.ADAPT,
+        "adapt_calibrate": AgentType.ADAPT,
+        "adapt_cohort": AgentType.ADAPT,
+        "adapt_train": AgentType.ADAPT,
         "dataselect": AgentType.DATA_SELECT,
         "data_select": AgentType.DATA_SELECT,
         "featureselect": AgentType.FEATURE_SELECT,

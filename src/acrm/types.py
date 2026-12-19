@@ -15,15 +15,25 @@ from typing import Any, Optional
 # 枚举
 # ---------------------------------------------------------------------------
 class AgentType(str, enum.Enum):
-    """动作/计划的目标专家枚举（Action.agent / Plan.action）。"""
+    """动作/计划的目标专家枚举（Action.agent / Plan.action）。
 
-    DATA_SELECT = "DataSelect"
+    v8：对外 canonical 动作为 FeatureSelect / TrainStrategist / Adapt / Terminate；
+    DataSelect / FeatureFilter / ModelEval / Explanation 保留为 deprecated 别名，
+    仍可解析与反序列化（旧轨迹可读）。
+    """
+
+    # ---- v8 canonical ----
     FEATURE_SELECT = "FeatureSelect"
-    FEATURE_FILTER = "FeatureFilter"
     TRAIN_STRATEGIST = "TrainStrategist"
+    ADAPT = "Adapt"
+    TERMINATE = "Terminate"
+
+    # ---- deprecated aliases（保留可解析/可反序列化）----
+    DATA_SELECT = "DataSelect"
+    FEATURE_FILTER = "FeatureFilter"
     MODEL_EVAL = "ModelEval"
     EXPLANATION = "Explanation"
-    TERMINATE = "Terminate"
+
     UNKNOWN = "Unknown"                  # BUG-8：未知动作哨兵（不静默当成 TERMINATE）
 
 
@@ -44,6 +54,7 @@ class TrajectoryResult(str, enum.Enum):
     TERMINATED = "TERMINATED"
     HUMAN_HANDOVER = "HUMAN_HANDOVER"
     TMAX_EXCEEDED = "TMAX_EXCEEDED"
+    PATIENCE_STOPPED = "PATIENCE_STOPPED"   # v8 新增：连续 K 轮无新 best
 
 
 # ---------------------------------------------------------------------------
@@ -65,6 +76,13 @@ class State:
     cohort_size: int = 0
     feature_count: int = 0
     flags: dict = field(default_factory=dict)               # 诊断标志
+    # ---- v8 扩展（默认值保证旧反序列化不炸）----
+    ks_val: Optional[float] = None          # validation KS（决策口径）
+    ks_test: Optional[float] = None         # test KS（仅 finalize 写入）
+    recipe_id: str = ""
+    accepted: Optional[bool] = None
+    rollback_count: int = 0
+    rounds_since_best: int = 0
 
 
 @dataclass
@@ -159,6 +177,82 @@ class MetricReport:
     gap: float = 0.0
     auc_oot: float = 0.5
     sample_sizes: dict = field(default_factory=dict)   # {train, valid, oot, good, bad}
+    # ---- v8 扩展（全部默认 None，旧 JSON 可读）----
+    ks_val: Optional[float] = None
+    ks_test: Optional[float] = None
+    auc_val: Optional[float] = None
+    auc_test: Optional[float] = None
+    psi_val: Optional[float] = None
+    psi_test: Optional[float] = None
+    ks_test_calibrated: Optional[float] = None
+    bad_rate_train: Optional[float] = None
+    bad_rate_val: Optional[float] = None
+    bad_rate_test: Optional[float] = None
+    eval_set: str = "val"          # val|test；仅观测，不参与选择
+
+
+# ---------------------------------------------------------------------------
+# v8：Recipe / Adapt Spec / 信用分配
+# ---------------------------------------------------------------------------
+@dataclass
+class AdaptSpec:
+    """Adapt 动作规格（单一专家，mode 区分能力）。"""
+
+    mode: str = "cohort"          # cohort|reweight|calibrate|adapt_train
+    params: dict = field(default_factory=dict)
+
+
+@dataclass
+class CalibrationSpec:
+    """概率校准规格（确定性）。"""
+
+    method: str = "none"          # none|prior|isotonic|platt
+    target_prevalence: Optional[float] = None
+    threshold: Optional[float] = None
+
+
+@dataclass
+class ReweightSpec:
+    """样本重加权规格（确定性）。"""
+
+    method: str = "none"          # none|time_decay|density_ratio
+    half_life_days: int = 180
+    clip: float = 10.0
+
+
+@dataclass
+class Recipe:
+    """可复现的数据/特征/训练 recipe（v8 快照与审计核心）。"""
+
+    recipe_id: str = ""
+    round: int = 0
+    cohort_spec: dict = field(default_factory=dict)
+    reweight: ReweightSpec = field(default_factory=ReweightSpec)
+    feature_cols: list = field(default_factory=list)
+    strategy: str = "base"
+    calibration: CalibrationSpec = field(default_factory=CalibrationSpec)
+    prefilter: dict = field(default_factory=dict)
+
+
+@dataclass
+class CreditEntry:
+    """单轮信用分配记录（eval_set 固定 val）。"""
+
+    round: int = 0
+    action: str = ""
+    mode: str = ""
+    params: dict = field(default_factory=dict)
+    ks_val_before: float = 0.0
+    ks_val_after: float = 0.0
+    delta_ks_val: float = 0.0
+    accepted: bool = False
+    rolled_back: bool = False
+    guardrails_ok: bool = True
+    target_met: bool = False
+    model_used: str = ""
+    eval_set: str = "val"
+    suppressed: bool = False
+    suppress_reason: str = ""
 
 
 @dataclass
@@ -251,7 +345,23 @@ def state_from_dict(d: dict) -> State:
         cohort_size=int(d.get("cohort_size", 0) or 0),
         feature_count=int(d.get("feature_count", 0) or 0),
         flags=dict(d.get("flags", {}) or {}),
+        ks_val=_opt_float(d.get("ks_val")),
+        ks_test=_opt_float(d.get("ks_test")),
+        recipe_id=str(d.get("recipe_id", "") or ""),
+        accepted=d.get("accepted"),
+        rollback_count=int(d.get("rollback_count", 0) or 0),
+        rounds_since_best=int(d.get("rounds_since_best", 0) or 0),
     )
+
+
+def _opt_float(v):
+    """宽容转 Optional[float]（缺字段/非法值 -> None）。"""
+    if v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
 
 
 def metric_report_from_dict(d: dict) -> MetricReport:
@@ -264,4 +374,82 @@ def metric_report_from_dict(d: dict) -> MetricReport:
         gap=float(d.get("gap", 0.0) or 0.0),
         auc_oot=float(d.get("auc_oot", 0.5) or 0.5),
         sample_sizes=dict(d.get("sample_sizes", {}) or {}),
+        ks_val=_opt_float(d.get("ks_val")),
+        ks_test=_opt_float(d.get("ks_test")),
+        auc_val=_opt_float(d.get("auc_val")),
+        auc_test=_opt_float(d.get("auc_test")),
+        psi_val=_opt_float(d.get("psi_val")),
+        psi_test=_opt_float(d.get("psi_test")),
+        ks_test_calibrated=_opt_float(d.get("ks_test_calibrated")),
+        bad_rate_train=_opt_float(d.get("bad_rate_train")),
+        bad_rate_val=_opt_float(d.get("bad_rate_val")),
+        bad_rate_test=_opt_float(d.get("bad_rate_test")),
+        eval_set=str(d.get("eval_set", "val") or "val"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# v8 序列化辅助（宽容缺字段）
+# ---------------------------------------------------------------------------
+def reweight_spec_from_dict(d: dict) -> ReweightSpec:
+    d = d if isinstance(d, dict) else {}
+    return ReweightSpec(
+        method=str(d.get("method", "none") or "none"),
+        half_life_days=int(d.get("half_life_days", 180) or 180),
+        clip=float(d.get("clip", 10.0) or 10.0),
+    )
+
+
+def calibration_spec_from_dict(d: dict) -> CalibrationSpec:
+    d = d if isinstance(d, dict) else {}
+    return CalibrationSpec(
+        method=str(d.get("method", "none") or "none"),
+        target_prevalence=_opt_float(d.get("target_prevalence")),
+        threshold=_opt_float(d.get("threshold")),
+    )
+
+
+def recipe_to_dict(recipe: Recipe) -> dict:
+    return to_jsonable(recipe)
+
+
+def recipe_from_dict(d: dict) -> Recipe:
+    if not isinstance(d, dict):
+        return Recipe()
+    feats = d.get("feature_cols", [])
+    return Recipe(
+        recipe_id=str(d.get("recipe_id", "") or ""),
+        round=int(d.get("round", 0) or 0),
+        cohort_spec=dict(d.get("cohort_spec", {}) or {}),
+        reweight=reweight_spec_from_dict(d.get("reweight")),
+        feature_cols=list(feats or []),
+        strategy=str(d.get("strategy", "base") or "base"),
+        calibration=calibration_spec_from_dict(d.get("calibration")),
+        prefilter=dict(d.get("prefilter", {}) or {}),
+    )
+
+
+def credit_entry_to_dict(entry: CreditEntry) -> dict:
+    return to_jsonable(entry)
+
+
+def credit_entry_from_dict(d: dict) -> CreditEntry:
+    if not isinstance(d, dict):
+        return CreditEntry()
+    return CreditEntry(
+        round=int(d.get("round", 0) or 0),
+        action=str(d.get("action", "") or ""),
+        mode=str(d.get("mode", "") or ""),
+        params=dict(d.get("params", {}) or {}),
+        ks_val_before=float(d.get("ks_val_before", 0.0) or 0.0),
+        ks_val_after=float(d.get("ks_val_after", 0.0) or 0.0),
+        delta_ks_val=float(d.get("delta_ks_val", 0.0) or 0.0),
+        accepted=bool(d.get("accepted", False)),
+        rolled_back=bool(d.get("rolled_back", False)),
+        guardrails_ok=bool(d.get("guardrails_ok", True)),
+        target_met=bool(d.get("target_met", False)),
+        model_used=str(d.get("model_used", "") or ""),
+        eval_set=str(d.get("eval_set", "val") or "val"),
+        suppressed=bool(d.get("suppressed", False)),
+        suppress_reason=str(d.get("suppress_reason", "") or ""),
     )

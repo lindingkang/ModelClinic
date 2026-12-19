@@ -26,10 +26,13 @@ def _base_params() -> dict:
 
 
 def train(train_df, feature_cols, y_col: str = "y", valid_df=None,
-          strategy: str = "base", n_estimators: int = None, fast: bool = False):
+          strategy: str = "base", n_estimators: int = None, fast: bool = False,
+          sample_weight=None):
     """训练 LightGBM 二分类模型。
 
     `fast=True`（HR-7）：preliminary 便宜评估，限制树数量（权威指标仍由正式训练给出）。
+    `sample_weight`（v8）：Adapt(reweight) 的样本权重，长度必须等于 train_df；
+    长度不符时忽略并告警（不阻断训练）。
     返回 (model, dict)：model 为 LGBMClassifier；dict 含 train_ks / valid_ks。
     """
     params = _base_params()
@@ -42,6 +45,20 @@ def train(train_df, feature_cols, y_col: str = "y", valid_df=None,
     X = train_df[feature_cols]
     y = train_df[y_col].astype(int)
 
+    w = None
+    if sample_weight is not None:
+        try:
+            w_arr = np.asarray(sample_weight, dtype=float)
+            if len(w_arr) == len(X) and np.all(np.isfinite(w_arr)) and np.all(w_arr >= 0):
+                w = w_arr
+            else:
+                import logging
+                logging.getLogger(__name__).warning(
+                    "sample_weight 长度不符或含非法值，忽略（len=%d vs %d）",
+                    len(w_arr), len(X))
+        except Exception:
+            w = None
+
     model = lgb.LGBMClassifier(**params)
 
     if valid_df is not None:
@@ -49,6 +66,7 @@ def train(train_df, feature_cols, y_col: str = "y", valid_df=None,
         yv = valid_df[y_col].astype(int)
         model.fit(
             X, y,
+            sample_weight=w,
             eval_set=[(Xv, yv)],
             eval_metric="auc",
             callbacks=[lgb.early_stopping(50, verbose=False)],
@@ -56,13 +74,14 @@ def train(train_df, feature_cols, y_col: str = "y", valid_df=None,
         valid_ks = ks_statistic(
             model.predict_proba(Xv, num_iteration=model.best_iteration_)[:, 1], yv)
     else:
-        model.fit(X, y)
+        model.fit(X, y, sample_weight=w)
         valid_ks = None
 
     train_scores = predict(model, train_df, feature_cols)
     train_ks = ks_statistic(train_scores, y)
 
-    return model, {"train_ks": train_ks, "valid_ks": valid_ks}
+    return model, {"train_ks": train_ks, "valid_ks": valid_ks,
+                   "weighted": bool(w is not None)}
 
 
 def predict(model, df, feature_cols) -> np.ndarray:

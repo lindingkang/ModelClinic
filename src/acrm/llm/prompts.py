@@ -11,9 +11,17 @@ from __future__ import annotations
 
 from src.acrm.types import State, MetricReport, ScenarioConfig
 
-# 动作枚举（与 types.AgentType 一致；含全部六专家 + 终止）
-ACTION_ENUM = ["DataSelect", "FeatureSelect", "FeatureFilter",
-               "TrainStrategist", "ModelEval", "Explanation", "Terminate"]
+# 动作枚举（v8 canonical：3 专家 + 终止；旧六专家保留为 LEGACY_ACTION_ENUM）
+ACTION_ENUM = ["FeatureSelect", "TrainStrategist", "Adapt", "Terminate"]
+LEGACY_ACTION_ENUM = ["DataSelect", "FeatureSelect", "FeatureFilter",
+                      "TrainStrategist", "ModelEval", "Explanation", "Terminate"]
+
+ADAPT_MODES = ["cohort", "reweight", "calibrate", "adapt_train"]
+
+
+def action_enum(legacy: bool = False) -> list:
+    """动作枚举（legacy=True 时返回旧六专家语义，供 --legacy-actions 回退）。"""
+    return list(LEGACY_ACTION_ENUM) if legacy else list(ACTION_ENUM)
 
 # 训练策略枚举（与 models.solver 支持一致）
 STRATEGY_ENUM = ["base", "high_regularization", "generalization", "more_capacity"]
@@ -46,20 +54,30 @@ def _preference_guide() -> str:
     )
 
 
-def _routing_schema() -> str:
+def _routing_schema(legacy_actions: bool = False) -> str:
+    enum = LEGACY_ACTION_ENUM if legacy_actions else ACTION_ENUM
+    extra = ""
+    if not legacy_actions:
+        extra = (
+            "\nAdapt 说明：统一「数据/分布适应」专家，mode ∈ {' / ".join(ADAPT_MODES) + "]}；"
+            "你只决定 mode 与高层意图，具体参数由专家依据 typed input 决定。\n"
+        )
     return (
         "你的输出是**单步路由计划**（不要一次性规划全轨迹），必须输出如下 JSON：\n"
         '{"action": "<enum>", "intent": "一句话高层语义意图", "reasoning": "一句话理由"}\n'
-        f"action 取值：{' / '.join(ACTION_ENUM)}。\n"
-        "意图示例：\"在稳定优先下恢复 OOT KS\"、\"缓解 fico/income 类特征的漂移\"、"
-        "\"尝试抗过拟合策略压低 Gap\"、\"复核指标并总结\"。\n"
+        f"action 取值：{' / '.join(enum)}。\n"
+        + extra +
+        "意图示例：\"在稳定优先下恢复 validation KS\"、\"缓解 fico/income 类特征的漂移\"、"
+        "\"尝试抗过拟合策略压低 Gap\"、\"用时间衰减加权适配新客群\"、\"复核指标并总结\"。\n"
         "注意：你**只决定下一步调谁与高层意图**；具体产物（选哪些特征、cohort 过滤、"
-        "具体训练策略）由对应专家依据其专属输入自行决定，**不要替它们决定**。\n"
+        "具体训练策略、reweight/calibrate 参数）由对应专家依据其专属输入自行决定，"
+        "**不要替它们决定**。\n"
         "reasoning 用一句话说明理由（审计用）。\n"
     )
 
 
-def orchestrator_system(cfg: ScenarioConfig = None, include_preference: bool = True) -> str:
+def orchestrator_system(cfg: ScenarioConfig = None, include_preference: bool = True,
+                        include_credit: bool = True, legacy_actions: bool = False) -> str:
     """Orchestrator system prompt：硬约束 + 偏好引导 + 路由 schema（无产物）。"""
     cfg = cfg or ScenarioConfig()
     parts = [
@@ -70,7 +88,7 @@ def orchestrator_system(cfg: ScenarioConfig = None, include_preference: bool = T
     ]
     if include_preference:
         parts += ["", _preference_guide()]
-    parts += ["", _routing_schema()]
+    parts += ["", _routing_schema(legacy_actions)]
     return "\n".join(parts)
 
 
@@ -87,14 +105,18 @@ def build_few_shot(serialized_trajectories) -> str:
 
 
 def orchestrator_user(state: State, retry_msgs=None, few_shot_text: str = "",
-                      history_text: str = "") -> str:
-    """Orchestrator user prompt：当前状态 + 检索 few-shot + 累计轨迹（完整 SAO）+ 单步指令。"""
+                      history_text: str = "", credit_text: str = "",
+                      legacy_actions: bool = False) -> str:
+    """Orchestrator user prompt：当前状态 + 检索 few-shot + 累计轨迹（完整 SAO）+ 信用分配 + 单步指令。"""
     lines = []
     if few_shot_text:
         lines.append(few_shot_text)
         lines.append("")
     lines.append("当前状态 s(t-1)：")
     lines.append(_state_block(state))
+    if credit_text:
+        lines.append("")
+        lines.append(credit_text)
     if history_text:
         lines.append("")
         lines.append("本会话累计轨迹（前面每步的 ⟨状态, 动作, 结果⟩，含执行后指标）：")
@@ -138,9 +160,80 @@ def _fmt_unstable(s: State) -> str:
 
 
 # ---------------------------------------------------------------------------
+# v8：信用分配摘要注入
+# ---------------------------------------------------------------------------
+def credit_block(entries) -> str:
+    """把最近若干条 CreditEntry 渲染成 prompt 注入文本（空列表返回 ""）。"""
+    rows = list(entries or [])
+    if not rows:
+        return ""
+    lines = ["【近期信用分配（validation 决策口径）】"]
+    for e in rows:
+        mode = f",{e.mode}" if getattr(e, "mode", "") else ""
+        tag = ""
+        if getattr(e, "suppressed", False) and getattr(e, "suppress_reason", ""):
+            tag = f" suppressed={e.suppress_reason}"
+        lines.append(
+            f"r{e.round} {e.action}{mode} Δks_val={e.delta_ks_val:+.4f} "
+            f"accepted={'Y' if e.accepted else 'N'}"
+            + (" rolled_back" if e.rolled_back else "") + tag)
+    lines.append("提示：连续无效/负贡献的动作会被抑制；请优先选择近期有效的动作类型或换新思路。")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# v8：Adapt 专家 prompts（cohort 复用 DataSelect 语义）
+# ---------------------------------------------------------------------------
+def adapt_system(mode: str, cfg: ScenarioConfig = None) -> str:
+    mode = str(mode or "cohort").lower()
+    if mode == "cohort":
+        base = data_select_system(cfg)
+        return base.replace("你是 ACRM 的 Data Select 专家。",
+                            "你是 ACRM 的 Adapt(cohort) 专家。")
+    if mode == "reweight":
+        return (
+            "你是 ACRM 的 Adapt(reweight) 专家。参数由确定性流程依据 typed input 决定，"
+            "你只需确认或给出 method（time_decay / density_ratio）的语义选择。"
+            "只输出 JSON：{\"method\": \"time_decay|density_ratio\"}。\n"
+        )
+    if mode == "calibrate":
+        return (
+            "你是 ACRM 的 Adapt(calibrate) 专家。参数由确定性流程依据 typed input 决定，"
+            "你只需确认或给出 method（prior / isotonic / platt）的语义选择。"
+            "只输出 JSON：{\"method\": \"prior|isotonic|platt\"}。\n"
+        )
+    return (
+        "你是 ACRM 的 Adapt(adapt_train) 专家（近期窗口/增量训练，v9 实现）。"
+        "当前版本为桩：请改选其他动作。\n"
+    )
+
+
+def adapt_user(state: State, mode: str, typed: dict = None) -> str:
+    mode = str(mode or "cohort").lower()
+    typed = typed or {}
+    if mode == "cohort":
+        return data_select_user(state, typed.get("drift_signal"),
+                                typed.get("business_constraints"))
+    lines = [f"当前状态：KS_val={state.ks_val if state.ks_val is not None else state.ks_oot:.3f}, "
+             f"KS_train={state.ks_train:.3f}, PSI={state.psi_oot:.3f}。"]
+    ds = typed.get("drift_signal") or {}
+    if ds:
+        lines.append(f"漂移信号：ks_base={ds.get('ks_base', 0):.3f}, "
+                     f"ks_trigger={ds.get('ks_trigger', 0):.3f}, 目标={ds.get('target_ks', 0):.3f}。")
+    if mode == "reweight":
+        lines.append("可选 method：time_decay（近期样本加权，需 issue_d）；"
+                     "density_ratio（对齐 validation 分布）。")
+    if mode == "calibrate":
+        lines.append("可选 method：prior（先验修正）/ isotonic（非参单调）/ platt（逻辑缩放）。")
+    lines.append("请输出 method JSON。")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # Specialist
 # ---------------------------------------------------------------------------
 def data_select_system(cfg: ScenarioConfig = None) -> str:
+    """deprecated（v8 起由 Adapt(cohort) 承担；保留以兼容 legacy 与旧测试）。"""
     cfg = cfg or ScenarioConfig()
     return (
         "你是 ACRM 的 Data Select 专家。依据「漂移信号 + 业务约束」自行决定 cohort DSL"

@@ -52,3 +52,14 @@ def ks_statistic(scores, y, bins: int = 10) -> float:
 def gap(ks_train: float, ks_oot: float) -> float:
     """训练 KS 与 OOT KS 之差的绝对值（FR-21）。"""
     return float(abs(ks_train - ks_oot))
+
+
+def calibrated_ks(scores, y, calibrator=None, bins: int = 10) -> float:
+    """校准后 KS（v8）：先应用 calibrator 再算 KS。
+
+    单调校准（isotonic/Platt/prior logit 平移）不改变排序 → KS 与原值相同；
+    该指标主要用于报告口径统一与部署阈值评估。calibrator 为 None → 普通 KS。
+    """
+    from src.acrm.models.calibration import apply_calibrator
+    s = apply_calibrator(calibrator, scores)
+    return ks_statistic(s, y, bins=bins)

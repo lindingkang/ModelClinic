@@ -35,13 +35,14 @@ def render(rows) -> str:
         "",
         "> Alignment Stream 显式标注为 **no-DPO surrogate**（ADR-5），本复现未宣称复现 DPO 对齐。",
         "",
-        "| 配置 | Rounds | KS | PSI | Gap | ∆KS | ∆PSI | ∆Gap |",
-        "|---|---|---|---|---|---|---|---|",
+        "| 配置 | Rounds | KS | KS_val | PSI | Gap | ∆KS | ∆PSI | ∆Gap |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     order = [k for k in DEFAULT_KEYS if k in by_name]
     for name in order:
         r = by_name[name]
         ks = r.get("ks_oot")
+        ks_val = r.get("ks_val")
         psi = r.get("psi_oot")
         gap = r.get("gap")
         rounds = r.get("rounds")
@@ -50,13 +51,14 @@ def render(rows) -> str:
         dgap = _delta(gap, g(anchor, "gap")) if anchor else None
 
         ks_s = "—" if ks is None else f"{ks:.3f}"
+        ks_val_s = "—" if ks_val is None else f"{ks_val:.3f}"
         psi_s = "—" if psi is None else f"{psi:.3f}"
         gap_s = "—" if gap is None else f"{gap:.3f}"
         rounds_s = "—" if rounds is None else str(rounds)
         dks_s = "—" if dks is None else f"{dks:+.3f}"
         dpsi_s = "—" if dpsi is None else f"{dpsi:+.3f}"
         dgap_s = "—" if dgap is None else f"{dgap:+.3f}"
-        lines.append(f"| {name} | {rounds_s} | {ks_s} | {psi_s} | {gap_s} | "
+        lines.append(f"| {name} | {rounds_s} | {ks_s} | {ks_val_s} | {psi_s} | {gap_s} | "
                      f"{dks_s} | {dpsi_s} | {dgap_s} |")
 
     if any(r.get("actions") for r in rows):

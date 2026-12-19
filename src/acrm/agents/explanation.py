@@ -10,6 +10,20 @@ from src.acrm.types import Outcome
 from src.acrm.llm import prompts
 
 
+def summarize(report) -> str:
+    """确定性摘要（v8）：EXPLANATION 内部化的模板文案（不调 LLM，可单测）。"""
+    if report is None:
+        return "无可用指标报告。"
+    r = report
+    parts = [
+        f"KS_train={r.ks_train:.3f}, KS_val={getattr(r, 'ks_val', None) if getattr(r, 'ks_val', None) is not None else r.ks_oot:.3f}",
+        f"PSI={r.psi_oot:.3f}, Gap={r.gap:.3f}, AUC={r.auc_oot:.3f}。",
+    ]
+    if getattr(r, "ks_test", None) is not None:
+        parts.append(f"KS_test={r.ks_test:.3f}。")
+    return "模型健康摘要（确定性）： " + " ".join(parts)
+
+
 class ExplanationAgent(Specialist):
     """FR-6：报告 -> 自然语言 s_t。"""
 

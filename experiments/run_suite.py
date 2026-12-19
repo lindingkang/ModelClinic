@@ -165,8 +165,18 @@ def step_ablation(args) -> dict:
         for r in out.get("rows", [])]}
 
 
+def step_v8_smoke(args) -> dict:
+    """v8 冒烟：小 subset + tmax=3 + best-of-n 1，验证 OOT 切分/接受回滚/信用日志链路。"""
+    cmd = [sys.executable, "-m", "experiments.run_refresh",
+           "--scenario", args.scenario, "--subset", "2000",
+           "--tmax", "3", "--best-of-n", "1"]
+    print(f"[{_now()}] run: {' '.join(cmd)}", flush=True)
+    subprocess.run(cmd, cwd=str(ROOT), check=True)
+    return {"scenario": args.scenario, "subset": 2000, "tmax": 3}
+
+
 STEPS = {"scenarios": step_scenarios, "converge": step_converge,
-         "ablation": step_ablation}
+         "ablation": step_ablation, "v8_smoke": step_v8_smoke}
 
 
 def parse_args():

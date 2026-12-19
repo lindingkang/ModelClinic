@@ -52,9 +52,12 @@ def main():
     train_df = filter_window(frame, *train_window)
     oot_df = filter_window(frame, *oot_window)
 
+    # v8：HPO 档也以 validation 选策略（test 不参与选择）
+    val_df, test_df, _ = _common.split_oot_df(oot_df)
+
     # ---- HPO-Only（锚点，离线）----
     print("[2/2] HPO-Only（离线网格搜索）…")
-    rows = [_common.run_hpo_only(train_df, oot_df, feature_cols)]
+    rows = [_common.run_hpo_only(train_df, val_df, feature_cols, val_df=val_df)]
 
     # ---- 三档 agent 消融（统一开关）----
     switch_sets = [

@@ -129,6 +129,46 @@ DRIFT_EVENTS: list = []
 N_FEATURES_TARGET_RANGE = (200, 400)
 
 
+# ==========================================================================
+# v8：时间外验证 + 最小闭环控制器 + 专家收敛（TRD_v8 §10）
+# 全部有默认值；不改生产 /root/.env，仅环境变量/CLI 覆盖。
+# ==========================================================================
+def _env_flag(name: str, default: str = "1") -> bool:
+    return os.getenv(name, default) not in ("", "0", "false", "False")
+
+
+def _env_opt_float(name: str, default: str = "") -> float | None:
+    v = os.getenv(name, default)
+    if v in ("", "none", "None", "null"):
+        return None
+    try:
+        return float(v)
+    except ValueError:
+        return None
+
+
+V8_ENABLED = _env_flag("V8_ENABLED", "1")                 # 0 = 回退 v7 行为
+OOT_VAL_FRAC = float(os.getenv("OOT_VAL_FRAC", "0.5"))    # OOT 前段 validation 比例
+OOT_MIN_SPLIT = int(os.getenv("OOT_MIN_SPLIT", "200"))    # 每段最小样本
+ACCEPT_DELTA = float(os.getenv("ACCEPT_DELTA", "0.002"))  # 接受阈值
+PATIENCE = int(os.getenv("PATIENCE", "5"))                # 连续无新 best 早停轮数
+STALL_PATIENCE = int(os.getenv("STALL_PATIENCE", "2"))    # 同一动作连续空转阈值
+CREDIT_LOG_LIMIT = int(os.getenv("CREDIT_LOG_LIMIT", "200"))
+CREDIT_PROMPT_LIMIT = int(os.getenv("CREDIT_PROMPT_LIMIT", "8"))
+CREDIT_NEG_WINDOW = int(os.getenv("CREDIT_NEG_WINDOW", "5"))
+CREDIT_NEG_THRESHOLD = int(os.getenv("CREDIT_NEG_THRESHOLD", "2"))
+LEGACY_ACTIONS = _env_flag("LEGACY_ACTIONS", "0")
+FEATURE_PREFILTER = _env_flag("FEATURE_PREFILTER", "1")
+REWEIGHT_MODE = os.getenv("REWEIGHT_MODE", "none")        # none|time_decay|density_ratio
+REWEIGHT_HALF_LIFE_DAYS = int(os.getenv("REWEIGHT_HALF_LIFE_DAYS", "180"))
+REWEIGHT_CLIP = float(os.getenv("REWEIGHT_CLIP", "10.0"))
+CALIBRATE_MODE = os.getenv("CALIBRATE_MODE", "none")      # none|prior|isotonic|platt
+CALIBRATE_TARGET_PREVALENCE = _env_opt_float("CALIBRATE_TARGET_PREVALENCE")
+ADAPT_TRAIN_ENABLED = _env_flag("ADAPT_TRAIN_ENABLED", "0")
+TEST_EVAL_ONCE = _env_flag("TEST_EVAL_ONCE", "1")
+CALIBRATION_MIN_SAMPLES = int(os.getenv("CALIBRATION_MIN_SAMPLES", "200"))
+
+
 def assert_configured() -> None:
     """启动时校验 API 密钥已配置，避免跑到一半才发现没 key。"""
     if not LLM_API_KEY:

@@ -9,7 +9,8 @@
 """
 from __future__ import annotations
 
-from src.acrm.types import GuardrailViolation, RuleType, ScenarioConfig
+from src.acrm.types import (GuardrailViolation, RuleType, ScenarioConfig, Plan,
+                            AgentType)
 from src.acrm.data.leakage import is_leakage, leakage_in
 
 
@@ -114,10 +115,17 @@ def _check_min_sample(sample_sizes, cfg) -> list:
     return out
 
 
+def _adapt_config(config: dict) -> dict:
+    """Adapt 计划的 config 归一化（非法回空 dict）。"""
+    return config if isinstance(config, dict) else {}
+
+
 def validate(plan, ctx: dict) -> list:
     """对 plan 做 Rule Stream 硬拦截，返回违规列表（空=pass）。
 
     ctx 需含：cfg(ScenarioConfig)；可选 psi_features、sample_sizes。
+    v8：支持 Adapt 各 mode（cohort→OBS_WINDOW/LEAKAGE；reweight/calibrate→白名单+禁泄露；
+    adapt_train→窗口）。
     """
     cfg = ctx.get("cfg") or ScenarioConfig()
     if not isinstance(cfg, ScenarioConfig):
@@ -128,6 +136,21 @@ def validate(plan, ctx: dict) -> list:
     violations.extend(_check_obs_window(plan, cfg))
     violations.extend(_check_leakage(plan))
     violations.extend(_check_min_sample(ctx.get("sample_sizes"), cfg))
+
+    # v8：Adapt 特定校验（在通用校验之上追加，不放宽任何旧约束）
+    if plan.action == AgentType.ADAPT:
+        ac = _adapt_config(plan.config or {})
+        mode = str(ac.get("mode") or "cohort").lower()
+        if mode == "cohort":
+            violations.extend(_check_obs_window(
+                Plan(action=AgentType.DATA_SELECT, config=ac), cfg))
+        elif mode not in ("reweight", "calibrate", "adapt_train"):
+            from src.acrm.types import GuardrailViolation, RuleType
+            violations.append(GuardrailViolation(
+                rule=RuleType.FEATURE_PSI,
+                message=f"Rejected: Adapt mode '{mode}' 不在允许列表"
+                        "（cohort/reweight/calibrate/adapt_train）。",
+                detail={"mode": mode}))
     return violations
 
 
