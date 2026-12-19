@@ -26,6 +26,10 @@ def parse_args():
     p.add_argument("--subset", type=int, default=settings.EVAL_SUBSET_SIZE)
     p.add_argument("--tmax", type=int, default=8)   # HR-7
     p.add_argument("--best-of-n", type=int, default=None)
+    p.add_argument("--target-ks", type=float, default=None,
+                   help="覆盖场景目标 OOT KS（默认走 HR-8：事件 ks_base，LC 上不可达）")
+    p.add_argument("--continue-on-unmet", action="store_true",
+                   help="未达标时禁止 LLM 提前终止（会跑满 tmax）")
     p.add_argument("--full", action="store_true", help="完整精度（不分子集）")
     return p.parse_args()
 
@@ -60,9 +64,14 @@ def main():
     ]
     for name, switches in switch_sets:
         print(f"  运行 {name} …")
+        overrides = dict(switches)
+        if args.target_ks is not None:
+            overrides["target_ks"] = float(args.target_ks)
+        if args.continue_on_unmet:
+            overrides["continue_on_unmet_terminate"] = True
         scenario = _common.build_scenario(
             event, tmax=args.tmax, best_of_n=args.best_of_n,
-            scenario_id=name, **switches)
+            scenario_id=name, **overrides)
         trigger = _common.build_trigger(event)
         summary = _common.run_orchestrator(
             event, scenario, trigger, frame, feature_cols, train_window, oot_window)

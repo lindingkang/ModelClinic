@@ -59,6 +59,25 @@ def render(rows) -> str:
         lines.append(f"| {name} | {rounds_s} | {ks_s} | {psi_s} | {gap_s} | "
                      f"{dks_s} | {dpsi_s} | {dgap_s} |")
 
+    if any(r.get("actions") for r in rows):
+        lines += [
+            "",
+            "## 轨迹差异（检索 / 对齐对决策路径的影响）",
+            "",
+            "> 最终 `best_report` 可能恰好收敛到同一模型，此时看**路径**与**首个达标轮**才能体现差异。",
+            "",
+            "| 配置 | 首个达标轮 | 最佳轮 | 动作序列 |",
+            "|---|---|---|---|",
+        ]
+        for name in order:
+            r = by_name[name]
+            acts = r.get("actions") or []
+            ft = r.get("first_target_round")
+            br = r.get("best_round")
+            lines.append(
+                f"| {name} | {'—' if ft is None else ft} | {'—' if br is None else br} | "
+                f"{' → '.join(acts) if acts else '—'} |")
+
     lines += [
         "",
         "说明：",
@@ -66,6 +85,8 @@ def render(rows) -> str:
         "- 相对锚点 = HPO-Only（ADR-3）；四档统一固定时序切分与子集（ADR-4）。",
         "- 方向性判定（AC-2）：HPO-Only 稳性最差；Rules 恢复合规但更慢；+Retrieval 提速；"
         "Full 稳定且不失 KS。若未达论文幅度，如实记录差异与原因。",
+        "- 若目标沿用 HR-8 默认（事件 ks_base），LC 上不可达 → 各档均 TMAX；"
+        "可用 `--target-ks` 指定数据可达目标复跑以观察收敛速度差异。",
     ]
     return "\n".join(lines) + "\n"
 

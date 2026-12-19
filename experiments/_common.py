@@ -175,10 +175,35 @@ def run_orchestrator(event, scenario, trigger, frame, feature_cols,
     traj = orch.run()
     report = orch.best_report
 
+    steps = traj.steps
+    actions = [st.action.agent.value for st in steps]
+    ks_track = [float(st.state.ks_oot) for st in steps]
+    if report is not None:
+        ks_track.append(float(report.ks_oot))
+    best_ks = max(ks_track) if ks_track else None
+    best_round = (ks_track.index(best_ks) + 1) if best_ks is not None else None
+    try:
+        target_ks = orch._target_ks()
+    except Exception:
+        target_ks = scenario.target_ks
+    first_target_round = None
+    if target_ks is not None:
+        for i in range(len(steps)):
+            post = steps[i + 1].state.ks_oot if i + 1 < len(steps) else (
+                report.ks_oot if report is not None else None)
+            if post is not None and float(post) >= float(target_ks):
+                first_target_round = i + 1
+                break
+
     return {
         "name": scenario.scenario_id,
         "rounds": len(traj.steps),
         "result": traj.result.value,
+        "actions": actions,
+        "best_ks_oot": best_ks,
+        "best_round": best_round,
+        "target_ks": target_ks,
+        "first_target_round": first_target_round,
         "ks_train": None if report is None else report.ks_train,
         "ks_oot": None if report is None else report.ks_oot,
         "psi_oot": None if report is None else report.psi_oot,
