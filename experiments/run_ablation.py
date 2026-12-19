@@ -31,6 +31,8 @@ def parse_args():
     p.add_argument("--continue-on-unmet", action="store_true",
                    help="未达标时禁止 LLM 提前终止（会跑满 tmax）")
     p.add_argument("--full", action="store_true", help="完整精度（不分子集）")
+    p.add_argument("--skip-static", action="store_true",
+                   help="v9：跳过 reweight_only/calibrate_only 静态基线档")
     return p.parse_args()
 
 
@@ -58,6 +60,16 @@ def main():
     # ---- HPO-Only（锚点，离线）----
     print("[2/2] HPO-Only（离线网格搜索）…")
     rows = [_common.run_hpo_only(train_df, val_df, feature_cols, val_df=val_df)]
+
+    # ---- v9：静态基线档（确定性，选择只看 validation；--skip-static 复现 v8 行为）----
+    if getattr(settings, "V9_ENABLED", True) and not args.skip_static:
+        for fn, label in ((_common.run_static_reweight, "reweight_only"),
+                          (_common.run_static_calibrate, "calibrate_only")):
+            print(f"  运行静态基线 {label} …")
+            try:
+                rows.append(fn(train_df, val_df, test_df, feature_cols))
+            except Exception as e:  # noqa: BLE001 静态档失败不阻断 agent 档
+                rows.append({"name": label, "error": str(e)[:200]})
 
     # ---- 三档 agent 消融（统一开关）----
     switch_sets = [

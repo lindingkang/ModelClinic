@@ -23,12 +23,23 @@ from src.acrm.models import lgbm
 MODES = ("cohort", "reweight", "calibrate", "adapt_train")
 REWEIGHT_KEYS = ("method", "half_life_days", "clip")
 CALIBRATE_KEYS = ("method", "target_prevalence", "threshold")
+ADAPT_TRAIN_KEYS = ("sub_method", "window_days", "window_frac", "half_life_days", "mode")
+SUB_METHODS = ("window", "weight")
 
 
 def normalize_mode(mode) -> str:
     """mode 规范化（纯函数，可单测）：未知/缺失回退 cohort。"""
     m = str(mode or "").strip().lower()
     return m if m in MODES else "cohort"
+
+
+def normalize_sub_method(sub) -> str:
+    """sub_method 规范化（纯函数，可单测）：非法/缺失回退 settings 默认（window）。"""
+    s = str(sub or "").strip().lower()
+    if s in SUB_METHODS:
+        return s
+    d = str(getattr(settings, "ADAPT_TRAIN_MODE", "window") or "window").lower()
+    return d if d in SUB_METHODS else "window"
 
 
 def _filter_params(config: dict, keys) -> dict:
@@ -49,7 +60,8 @@ class AdaptAgent(Specialist):
                 return self._run_reweight(context, _filter_params(config, REWEIGHT_KEYS))
             if mode == "calibrate":
                 return self._run_calibrate(context, _filter_params(config, CALIBRATE_KEYS))
-            return self._run_adapt_train(context)
+            return self._run_adapt_train(
+                context, _filter_params(config, ADAPT_TRAIN_KEYS))
         except Exception as e:  # 确定性降级：不改状态
             return Outcome(
                 diagnostic_flags={"adapt_failed": True, "adapt_mode": mode,
@@ -138,13 +150,73 @@ class AdaptAgent(Specialist):
             detail=detail,
         )
 
-    def _run_adapt_train(self, context: dict) -> Outcome:
-        enabled = bool(getattr(settings, "ADAPT_TRAIN_ENABLED", False))
-        if enabled:
-            # 预留：近期窗口/近期加权/增量 fine-tune 在 v9 落地。
-            return Outcome(detail="Adapt(adapt_train): 已启用但实现于 v9，本轮为桩。",
+    def _run_adapt_train(self, context: dict, params: dict) -> Outcome:
+        """v9：近期窗口 / 近期加权训练（概念漂移杠杆，确定性）。
+
+        双门控：V9_ENABLED 且 ADAPT_TRAIN_ENABLED 才生效；否则保持 v8 桩行为。
+        窗口/权重只由 train_df 的 issue_d 决定，永不读取 val/test。
+        """
+        if not (getattr(settings, "V9_ENABLED", True)
+                and getattr(settings, "ADAPT_TRAIN_ENABLED", False)):
+            return Outcome(detail="Adapt(adapt_train): 桩（ADAPT_TRAIN_ENABLED 默认关闭），状态未变。",
                            diagnostic_flags={"adapt_train_stub": True,
-                                             "adapt_train_enabled": True})
-        return Outcome(detail="Adapt(adapt_train): 桩（默认关闭），状态未变。",
-                       diagnostic_flags={"adapt_train_stub": True,
-                                         "adapt_train_enabled": False})
+                                             "adapt_train_enabled": False})
+        from src.acrm.data.adapt_train import (slice_recent_window,
+                                               recent_decay_weights,
+                                               combine_weights)
+        train_df = context.get("train_df")
+        if train_df is None or len(train_df) == 0:
+            return Outcome(detail="Adapt(adapt_train): train_df 为空，跳过。",
+                           diagnostic_flags={"adapt_train_applied": False,
+                                             "adapt_train_failed": True})
+        sub = normalize_sub_method(params.get("sub_method"))
+
+        if sub == "window":
+            window_days = params.get("window_days", settings.ADAPT_TRAIN_WINDOW_DAYS)
+            window_frac = params.get("window_frac", settings.ADAPT_TRAIN_WINDOW_FRAC)
+            sliced, meta = slice_recent_window(train_df, window_days, window_frac)
+            if sliced is None or len(sliced) < int(settings.ADAPT_TRAIN_MIN_SAMPLES):
+                return Outcome(detail=(f"Adapt(adapt_train/window): 切片不足"
+                                       f"（{0 if sliced is None else len(sliced)} < "
+                                       f"{settings.ADAPT_TRAIN_MIN_SAMPLES} 或 {meta}），降级 no-op。"),
+                               diagnostic_flags={"adapt_train_applied": False,
+                                                 "adapt_train_failed": True})
+            spec = {"sub_method": "window", **meta}
+            old_w = context.get("sample_weight")
+            context["train_df"] = sliced
+            if old_w is not None and len(old_w) != len(sliced):
+                context["sample_weight"] = None
+                spec["weight_reset"] = True
+            context["adapt_train_spec"] = spec
+            detail = (f"Adapt(adapt_train/window): 训练集 {meta['n_before']}→{meta['n_after']}，"
+                      f"覆盖 {meta.get('days_covered', 0):.0f} 天"
+                      + ("，旧权重已重置。" if spec.get("weight_reset") else "。"))
+            return Outcome(
+                updated_metrics={"adapt_train_sub": "window",
+                                 "n_train_after": int(len(sliced))},
+                diagnostic_flags={"adapt_train_applied": True},
+                detail=detail,
+            )
+
+        # weight：短半衰期近期加权，与既有权重相乘后归一（复用 sample_weight 通道）
+        half_life = int(params.get("half_life_days", settings.ADAPT_TRAIN_HALF_LIFE_DAYS))
+        w_new = recent_decay_weights(train_df, half_life)
+        if w_new is None:
+            return Outcome(detail="Adapt(adapt_train/weight): 无法计算近期权重（缺 issue_d），跳过。",
+                           diagnostic_flags={"adapt_train_applied": False,
+                                             "adapt_train_failed": True})
+        w = combine_weights(context.get("sample_weight"), w_new)
+        if w is None:
+            return Outcome(detail="Adapt(adapt_train/weight): 权重合成失败，跳过。",
+                           diagnostic_flags={"adapt_train_applied": False,
+                                             "adapt_train_failed": True})
+        context["sample_weight"] = w
+        context["adapt_train_spec"] = {"sub_method": "weight",
+                                       "half_life_days": half_life}
+        detail = (f"Adapt(adapt_train/weight): 短半衰期 {half_life}d 近期加权"
+                  f"（w_mean={float(np.mean(w)):.3f}），下次重训生效。")
+        return Outcome(
+            updated_metrics={"adapt_train_sub": "weight"},
+            diagnostic_flags={"adapt_train_applied": True},
+            detail=detail,
+        )

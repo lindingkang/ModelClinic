@@ -186,6 +186,124 @@ def run_hpo_only(train_df, oot_df, feature_cols, seed=42, val_df=None):
     }
 
 
+def run_static_reweight(train_df, val_df, test_df, feature_cols, seed=42):
+    """v9 静态基线档 reweight_only：确定性重加权原语 + base 策略。
+
+    - 候选 method：time_decay / density_ratio；按 **validation KS** 选优
+      （并列按固定顺序 time_decay → density_ratio）。
+    - test 只在选优后一次性评估（不参与选择）。
+    - 失败回退：全部 method 失败 → 无权重 base 训练，selection_detail 注明。
+    """
+    from src.acrm.models import lgbm
+    from src.acrm.agents.model_eval import compute_eval_report
+    from src.acrm.data.reweight import Reweighter
+
+    valid_df = None
+    if len(train_df) >= 50:
+        valid_df = train_df.sample(frac=0.2, random_state=seed)
+    detail = []
+    best = None
+    for method in ("time_decay", "density_ratio"):
+        try:
+            ref = val_df if method == "density_ratio" else None
+            rw = Reweighter(method=method, half_life_days=settings.REWEIGHT_HALF_LIFE_DAYS,
+                            clip=settings.REWEIGHT_CLIP).fit(train_df, ref)
+            w = rw.weights_ if not rw.failed and rw.weights_ is not None else None
+            model, _ = lgbm.train(train_df, feature_cols, "y", valid_df=valid_df,
+                                  strategy="base", sample_weight=w)
+            report = compute_eval_report(model, train_df, val_df, feature_cols,
+                                         eval_name="val")
+            if valid_df is not None:
+                report.sample_sizes["valid"] = len(valid_df)
+            ks_dec = float(report.ks_val if report.ks_val is not None else report.ks_oot)
+            detail.append(f"{method}: ks_val={ks_dec:.4f}"
+                          + ("（权重失败回退恒等）" if rw.failed else ""))
+            cand = (ks_dec, ("time_decay", "density_ratio").index(method), method, model, report)
+            if best is None or (-cand[0], cand[1]) < (-best[0], best[1]):
+                best = cand
+        except Exception as e:  # noqa: BLE001
+            detail.append(f"{method}: 失败 {e}")
+    if best is None:
+        model, _ = lgbm.train(train_df, feature_cols, "y", valid_df=valid_df, strategy="base")
+        report = compute_eval_report(model, train_df, val_df, feature_cols, eval_name="val")
+        best = (float(report.ks_val or report.ks_oot), 0, "none", model, report)
+        detail.append("全部 method 失败 → 无权重 base 回退")
+    ks_val, _, method, model, report = best
+    if test_df is not None and len(test_df) > 0:
+        rep_t = compute_eval_report(model, train_df, test_df, feature_cols, eval_name="test")
+        for k in ("ks_test", "auc_test", "psi_test", "bad_rate_test"):
+            setattr(report, k, getattr(rep_t, k, None))
+    return {
+        "name": "reweight_only", "rounds": 1, "strategy": "base",
+        "ks_train": report.ks_train, "ks_oot": report.ks_oot,
+        "psi_oot": report.psi_oot, "gap": report.gap,
+        "ks_val": getattr(report, "ks_val", None),
+        "reweight_method": method, "selection_detail": "; ".join(detail),
+        "report": report,
+    }
+
+
+def run_static_calibrate(train_df, val_df, test_df, feature_cols, seed=42):
+    """v9 静态基线档 calibrate_only：确定性校准原语 + base 策略。
+
+    - 候选：isotonic（恒可用）；CALIBRATE_TARGET_PREVALENCE 非空时追加 prior。
+    - 校准器在 validation 上拟合，按 validation KS 选优
+      （单调校准 KS 并列属预期，isotonic → prior 顺序 tie-break）。
+    - test 一次性评估并写 ks_test_calibrated。
+    """
+    from src.acrm.models import lgbm
+    from src.acrm.agents.model_eval import compute_eval_report
+    from src.acrm.models import calibration as calib
+    from src.acrm.metrics.ks import calibrated_ks
+
+    valid_df = None
+    if len(train_df) >= 50:
+        valid_df = train_df.sample(frac=0.2, random_state=seed)
+    model, _ = lgbm.train(train_df, feature_cols, "y", valid_df=valid_df, strategy="base")
+    val_scores = lgbm.predict(model, val_df, feature_cols)
+    y_val = val_df["y"].values
+
+    methods = [("isotonic", None)]
+    if settings.CALIBRATE_TARGET_PREVALENCE:
+        methods.append(("prior", float(settings.CALIBRATE_TARGET_PREVALENCE)))
+    detail = []
+    best = None
+    base_ks = None
+    for i, (method, target) in enumerate(methods):
+        calibrator = calib.fit_calibrator(method, val_scores, y_val, target_prevalence=target)
+        if calibrator is None or getattr(calibrator, "failed", False):
+            detail.append(f"{method}: 拟合失败/样本不足，恒等回退")
+            continue
+        ks_val = calibrated_ks(val_scores, y_val, calibrator)
+        if base_ks is None:
+            base_ks = ks_val
+        detail.append(f"{method}: ks_val={ks_val:.4f}")
+        cand = (ks_val, i, method, calibrator)
+        if best is None or (-cand[0], cand[1]) < (-best[0], best[1]):
+            best = cand
+    method, calibrator = (("isotonic", None) if best is None
+                          else (best[2], best[3]))
+    report = compute_eval_report(model, train_df, val_df, feature_cols, eval_name="val")
+    if valid_df is not None:
+        report.sample_sizes["valid"] = len(valid_df)
+    if test_df is not None and len(test_df) > 0:
+        rep_t = compute_eval_report(model, train_df, test_df, feature_cols, eval_name="test")
+        for k in ("ks_test", "auc_test", "psi_test", "bad_rate_test"):
+            setattr(report, k, getattr(rep_t, k, None))
+        test_scores = lgbm.predict(model, test_df, feature_cols)
+        report.ks_test_calibrated = calibrated_ks(test_scores, test_df["y"].values, calibrator)
+    if best is None:
+        detail.append("全部 method 失败 → 未校准（恒等）")
+    return {
+        "name": "calibrate_only", "rounds": 1, "strategy": "base",
+        "ks_train": report.ks_train, "ks_oot": report.ks_oot,
+        "psi_oot": report.psi_oot, "gap": report.gap,
+        "ks_val": getattr(report, "ks_val", None),
+        "calibrate_method": method, "selection_detail": "; ".join(detail),
+        "report": report,
+    }
+
+
 def run_orchestrator(event, scenario, trigger, frame, feature_cols,
                      train_window, oot_window) -> dict:
     """跑一档 orchestrator，返回报告摘要 dict。"""

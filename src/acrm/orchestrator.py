@@ -185,6 +185,7 @@ class Orchestrator:
             "sample_weight": None,
             "prefilter": {},
             "adapt_mode": "",
+            "adapt_train_spec": {},
         }
         self._refresh_typed_inputs(s0)
         self._record_best(report, s0)
@@ -370,7 +371,8 @@ class Orchestrator:
             keys = {"cohort": ("obs_window", "perf_window", "mode"),
                     "reweight": ("method", "half_life_days", "clip", "mode"),
                     "calibrate": ("method", "target_prevalence", "threshold", "mode"),
-                    "adapt_train": ("mode",)}.get(mode, ("mode",))
+                    "adapt_train": ("sub_method", "window_days", "window_frac",
+                                    "half_life_days", "mode")}.get(mode, ("mode",))
         elif plan.action == AgentType.TRAIN_STRATEGIST:
             keys = ("strategy",)
         elif plan.action == AgentType.FEATURE_SELECT:
@@ -422,6 +424,7 @@ class Orchestrator:
                 few_shot_text = prompts.build_few_shot(stream.retrieve_texts(state))
         history_text = self._history_text()
         credit_text = self._credit_text()
+        advice_text = self._advice_text()
 
         system = prompts.orchestrator_system(cfg, include_preference=cfg.use_alignment,
                                              legacy_actions=self.legacy_actions)
@@ -429,7 +432,8 @@ class Orchestrator:
                                          few_shot_text=few_shot_text,
                                          history_text=history_text,
                                          credit_text=credit_text,
-                                         legacy_actions=self.legacy_actions)
+                                         legacy_actions=self.legacy_actions,
+                                         advice_text=advice_text)
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": user}]
 
@@ -497,7 +501,8 @@ class Orchestrator:
             self.delegate(action)
             if action.agent in (AgentType.DATA_SELECT, AgentType.FEATURE_SELECT,
                                 AgentType.FEATURE_FILTER, AgentType.ADAPT):
-                if action.agent != AgentType.ADAPT or self._action_mode(plan) in ("", "cohort", "reweight"):
+                if action.agent != AgentType.ADAPT or self._action_mode(plan) in (
+                        "", "cohort", "reweight", "adapt_train"):
                     self._refit_and_eval()
             report = cloned.get("report")
             if report is None or cloned.get("refit_skipped"):
@@ -648,11 +653,13 @@ class Orchestrator:
             strategy=str(self.context.get("strategy") or "base"),
             calibration=cal if isinstance(cal, CalibrationSpec) else CalibrationSpec(),
             prefilter=dict(self.context.get("prefilter") or {}),
+            adapt_train=dict(self.context.get("adapt_train_spec") or {}),
         )
 
     _SNAPSHOT_FIELDS = ("train_df", "feature_cols", "nominated_features", "strategy",
                         "cohort_spec", "reweight_spec", "calibration_spec", "calibrator",
                         "sample_weight", "prefilter", "adapt_mode",
+                        "adapt_train_spec",
                         "psi_features", "iv_features", "sample_sizes",
                         "model", "report")
 
@@ -721,6 +728,70 @@ class Orchestrator:
             return ""
         limit = int(getattr(settings, "CREDIT_PROMPT_LIMIT", 8))
         return prompts.credit_block(self.credit_log[-limit:])
+
+    # ---- v9：credit 驱动的确定性动作建议器（非强制路由，零依赖）----
+    def _advice_stats(self) -> list:
+        """最近 N 条 credit 按 (action, mode) 聚合；异常/空 → []。"""
+        try:
+            win = int(getattr(settings, "CREDIT_ADVICE_WINDOW", 20))
+            rows = self.credit_log[-win:] if win > 0 else []
+            agg: dict = {}
+            for e in rows:
+                key = (str(e.action), str(e.mode or ""))
+                a = agg.setdefault(key, {"action": key[0], "mode": key[1],
+                                         "n": 0, "accepted": 0,
+                                         "delta_sum": 0.0, "last_delta": 0.0})
+                a["n"] += 1
+                a["accepted"] += int(bool(e.accepted))
+                a["delta_sum"] += float(e.delta_ks_val)
+                a["last_delta"] = float(e.delta_ks_val)
+            out = []
+            for a in agg.values():
+                out.append({"action": a["action"], "mode": a["mode"],
+                            "n": a["n"], "accepted": a["accepted"],
+                            "accept_rate": (a["accepted"] / a["n"]) if a["n"] else 0.0,
+                            "mean_delta": a["delta_sum"] / a["n"] if a["n"] else 0.0,
+                            "last_delta": a["last_delta"]})
+            out.sort(key=lambda x: (-x["mean_delta"], -x["n"], x["action"], x["mode"]))
+            return out
+        except Exception:
+            return []
+
+    def _advice_recommend(self, stats) -> str | None:
+        """确定性推荐：n≥MIN_COUNT、mean_delta>0、未 banned/未 stalled；排序取第一。"""
+        try:
+            min_n = int(getattr(settings, "CREDIT_ADVICE_MIN_COUNT", 2))
+            patience = int(getattr(settings, "STALL_PATIENCE", 2))
+            for s in stats or []:
+                if int(s.get("n", 0)) < min_n or float(s.get("mean_delta", 0.0)) <= 0:
+                    continue
+                key = (s["action"], s["mode"],
+                       json.dumps({"mode": s["mode"]} if s["action"] == "Adapt" else {},
+                                  sort_keys=True))
+                if key in self.banned_keys:
+                    continue
+                stall_key = (s["action"], s["mode"])
+                if self.stall_counts.get(stall_key, 0) >= patience > 0:
+                    continue
+                if s["action"] == "Adapt":
+                    return f"Adapt(mode={s['mode'] or 'cohort'})"
+                return s["action"]
+            return None
+        except Exception:
+            return None
+
+    def _advice_text(self) -> str:
+        if (not self.v8_enabled or not getattr(settings, "V9_ENABLED", True)
+                or not getattr(settings, "CREDIT_ADVICE_ENABLED", True)
+                or self.legacy_actions):
+            return ""
+        try:
+            stats = self._advice_stats()
+            if not stats:
+                return ""
+            return prompts.advice_block(stats, self._advice_recommend(stats))
+        except Exception:
+            return ""
 
     def _finalize_test_eval(self):
         """唯一一次 test 评估（TRD_v8 §8.2，幂等）；best_report 补充双口径字段。"""
@@ -1002,7 +1073,8 @@ class Orchestrator:
             # 数据/特征/适应动作之后重拟合+重评估（对齐论文"每次动作都给出 preliminary KS"）。
             needs_refit = a_t.agent in (AgentType.DATA_SELECT, AgentType.FEATURE_SELECT,
                                         AgentType.FEATURE_FILTER)
-            if a_t.agent == AgentType.ADAPT and self._action_mode(plan) in ("cohort", "reweight"):
+            if a_t.agent == AgentType.ADAPT and self._action_mode(plan) in (
+                    "cohort", "reweight", "adapt_train"):
                 needs_refit = True
             if needs_refit:
                 self._refit_and_eval()
@@ -1068,6 +1140,7 @@ class Orchestrator:
                 s_t.accepted = False
             if accepted:
                 s_t.recipe_id = recipe.recipe_id
+                s_t.accepted = True
             s_t.rounds_since_best = self.rounds_since_best
             print(f"  更新后: KS_train={s_t.ks_train:.3f}, KS_val={self._decision_ks(s_t):.3f}, "
                   f"PSI={s_t.psi_oot:.3f}, gap={s_t.gap:.3f} | "

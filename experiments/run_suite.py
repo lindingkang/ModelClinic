@@ -175,8 +175,26 @@ def step_v8_smoke(args) -> dict:
     return {"scenario": args.scenario, "subset": 2000, "tmax": 3}
 
 
+def step_converge_report(args) -> dict:
+    """v9：converge 哨兵 → docs/收敛实验报告.md（纯只读；失败不影响既有 step）。"""
+    from experiments import report_converge
+    events = [e.strip() for e in args.events.split(",")] if hasattr(args, "events") else \
+        [e.strip() for e in __import__("experiments.report_converge",
+                                       fromlist=["DEFAULT_EVENTS"]).DEFAULT_EVENTS.split(",")]
+    rows = []
+    for ev in events:
+        if (args.state_dir / f"converge_{ev}.json").exists():
+            rows.append(report_converge.collect_event(ev, args.state_dir, args.logs_dir))
+    md = report_converge.render_md(rows)
+    out = args.state_dir.parent.parent / "docs" / "收敛实验报告.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(md, encoding="utf-8")
+    return {"events": [r["event"] for r in rows], "out": str(out)}
+
+
 STEPS = {"scenarios": step_scenarios, "converge": step_converge,
-         "ablation": step_ablation, "v8_smoke": step_v8_smoke}
+         "ablation": step_ablation, "v8_smoke": step_v8_smoke,
+         "converge_report": step_converge_report}
 
 
 def parse_args():

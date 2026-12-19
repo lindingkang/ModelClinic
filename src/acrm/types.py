@@ -232,6 +232,7 @@ class Recipe:
     strategy: str = "base"
     calibration: CalibrationSpec = field(default_factory=CalibrationSpec)
     prefilter: dict = field(default_factory=dict)
+    adapt_train: dict = field(default_factory=dict)   # v9：近期窗口/加权训练 spec
 
 
 @dataclass
@@ -426,6 +427,7 @@ def recipe_from_dict(d: dict) -> Recipe:
         strategy=str(d.get("strategy", "base") or "base"),
         calibration=calibration_spec_from_dict(d.get("calibration")),
         prefilter=dict(d.get("prefilter", {}) or {}),
+        adapt_train=dict(d.get("adapt_train", {}) or {}) if isinstance(d.get("adapt_train", {}), dict) else {},
     )
 
 

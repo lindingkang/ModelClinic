@@ -13,7 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config import settings
 
-DEFAULT_KEYS = ["hpo_only", "rules_only", "rules_retrieval", "full"]
+DEFAULT_KEYS = ["hpo_only", "reweight_only", "calibrate_only",
+                "rules_only", "rules_retrieval", "full"]
 
 
 def _delta(val, anchor, psign=+1):
@@ -34,15 +35,20 @@ def render(rows) -> str:
         "# 消融报告（对齐论文 Table 3）",
         "",
         "> Alignment Stream 显式标注为 **no-DPO surrogate**（ADR-5），本复现未宣称复现 DPO 对齐。",
+        "> v9：`reweight_only`/`calibrate_only` 为确定性静态基线档，选择只看 validation；"
+        "单调校准不改变排序 → 其 KS_val 与未校准相同属预期，价值体现在校准后概率质量；"
+        "KS_test 为选优完成后的一次性评估，不参与选择。KS 对坏账率（prevalence）敏感，跨期不可直接比较。",
         "",
-        "| 配置 | Rounds | KS | KS_val | PSI | Gap | ∆KS | ∆PSI | ∆Gap |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| 配置 | Rounds | KS | KS_val | KS_test | KS_test_cal | PSI | Gap | ∆KS | ∆PSI | ∆Gap |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     order = [k for k in DEFAULT_KEYS if k in by_name]
     for name in order:
         r = by_name[name]
         ks = r.get("ks_oot")
         ks_val = r.get("ks_val")
+        ks_test = r.get("ks_test")
+        ks_test_cal = r.get("ks_test_calibrated")
         psi = r.get("psi_oot")
         gap = r.get("gap")
         rounds = r.get("rounds")
@@ -58,8 +64,10 @@ def render(rows) -> str:
         dks_s = "—" if dks is None else f"{dks:+.3f}"
         dpsi_s = "—" if dpsi is None else f"{dpsi:+.3f}"
         dgap_s = "—" if dgap is None else f"{dgap:+.3f}"
-        lines.append(f"| {name} | {rounds_s} | {ks_s} | {ks_val_s} | {psi_s} | {gap_s} | "
-                     f"{dks_s} | {dpsi_s} | {dgap_s} |")
+        ks_test_s = "—" if ks_test is None else f"{ks_test:.3f}"
+        ks_cal_s = "—" if ks_test_cal is None else f"{ks_test_cal:.3f}"
+        lines.append(f"| {name} | {rounds_s} | {ks_s} | {ks_val_s} | {ks_test_s} | "
+                     f"{ks_cal_s} | {psi_s} | {gap_s} | {dks_s} | {dpsi_s} | {dgap_s} |")
 
     if any(r.get("actions") for r in rows):
         lines += [

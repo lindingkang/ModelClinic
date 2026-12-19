@@ -59,11 +59,15 @@ class TrainStrategistAgent(Specialist):
             context["feature_cols"] = feature_cols
 
         model, info = lgbm.train(train_df, feature_cols, "y",
-                                 valid_df=context.get("valid_df"), strategy=strategy)
+                                 valid_df=context.get("valid_df"), strategy=strategy,
+                                 sample_weight=context.get("sample_weight"))
         context["model"] = model
 
-        from src.acrm.agents.model_eval import compute_metrics
-        report = compute_metrics(model, train_df, oot_df, feature_cols)
+        # v8：决策口径 = validation（context["oot_df"] 已指向决策集）；
+        # compute_eval_report 统一填充 ks_val/bad_rate 等双口径字段。
+        from src.acrm.agents.model_eval import compute_eval_report
+        report = compute_eval_report(model, train_df, oot_df, feature_cols,
+                                     eval_name="val")
         if context.get("valid_df") is not None:
             report.sample_sizes["valid"] = len(context["valid_df"])
         context["report"] = report

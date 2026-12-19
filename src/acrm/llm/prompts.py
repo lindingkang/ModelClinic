@@ -106,8 +106,8 @@ def build_few_shot(serialized_trajectories) -> str:
 
 def orchestrator_user(state: State, retry_msgs=None, few_shot_text: str = "",
                       history_text: str = "", credit_text: str = "",
-                      legacy_actions: bool = False) -> str:
-    """Orchestrator user prompt：当前状态 + 检索 few-shot + 累计轨迹（完整 SAO）+ 信用分配 + 单步指令。"""
+                      legacy_actions: bool = False, advice_text: str = "") -> str:
+    """Orchestrator user prompt：当前状态 + few-shot + 累计轨迹 + 信用分配 + 动作建议 + 单步指令。"""
     lines = []
     if few_shot_text:
         lines.append(few_shot_text)
@@ -117,6 +117,9 @@ def orchestrator_user(state: State, retry_msgs=None, few_shot_text: str = "",
     if credit_text:
         lines.append("")
         lines.append(credit_text)
+    if advice_text:
+        lines.append("")
+        lines.append(advice_text)
     if history_text:
         lines.append("")
         lines.append("本会话累计轨迹（前面每步的 ⟨状态, 动作, 结果⟩，含执行后指标）：")
@@ -128,6 +131,22 @@ def orchestrator_user(state: State, retry_msgs=None, few_shot_text: str = "",
             lines.append(f" - {m}")
     lines.append("")
     lines.append("请输出**单步**路由计划（JSON）：下一步调哪个专家 + 高层意图；或 Terminate。")
+    return "\n".join(lines)
+
+
+def advice_block(stats, recommended=None) -> str:
+    """v9：近期动作统计 + 确定性建议（空 stats 返回 ""；仅供参考，非强制路由）。"""
+    rows = list(stats or [])
+    if not rows:
+        return ""
+    lines = ["【近期动作统计（validation，供参考）】"]
+    for s in rows:
+        lines.append(f"{s['action']}" + (f"({s['mode']})" if s.get("mode") else "")
+                     + f": n={s['n']}, accept={s['accepted']}/{s['n']}, "
+                       f"meanΔ={s['mean_delta']:+.4f}, lastΔ={s['last_delta']:+.4f}")
+    if recommended:
+        lines.append(f"建议下一步动作类型：{recommended}"
+                     "（基于近期统计，仅供参考，非强制）")
     return "\n".join(lines)
 
 
@@ -202,6 +221,17 @@ def adapt_system(mode: str, cfg: ScenarioConfig = None) -> str:
             "你只需确认或给出 method（prior / isotonic / platt）的语义选择。"
             "只输出 JSON：{\"method\": \"prior|isotonic|platt\"}。\n"
         )
+    if mode == "adapt_train":
+        return (
+            "你是 ACRM 的 Adapt(adapt_train) 专家（近期窗口/近期加权训练，针对概念漂移）。\n"
+            "只输出 JSON，schema：\n"
+            '{"sub_method": "window|weight", "window_days": int, "window_frac": float, '
+            '"half_life_days": int}\n'
+            "语义：window=只用最近 N 天样本重训（window_days 与 window_frac 二选一，"
+            "days 优先）；weight=保留全量样本但近期加权（half_life_days 越短越强调近期）。\n"
+            "约束：window_days ≤ 最大观察窗口；切片样本量不得低于最小样本护栏；"
+            "不需要的字段省略即可。\n"
+        )
     return (
         "你是 ACRM 的 Adapt(adapt_train) 专家（近期窗口/增量训练，v9 实现）。"
         "当前版本为桩：请改选其他动作。\n"
@@ -225,6 +255,9 @@ def adapt_user(state: State, mode: str, typed: dict = None) -> str:
                      "density_ratio（对齐 validation 分布）。")
     if mode == "calibrate":
         lines.append("可选 method：prior（先验修正）/ isotonic（非参单调）/ platt（逻辑缩放）。")
+    if mode == "adapt_train":
+        lines.append("可选 sub_method：window（最近 N 天样本重训）/ weight（近期样本加权）。"
+                     "window 需给 window_days 或 window_frac；weight 需给 half_life_days。")
     lines.append("请输出 method JSON。")
     return "\n".join(lines)
 

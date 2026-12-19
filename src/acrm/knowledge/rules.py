@@ -144,8 +144,39 @@ def validate(plan, ctx: dict) -> list:
         if mode == "cohort":
             violations.extend(_check_obs_window(
                 Plan(action=AgentType.DATA_SELECT, config=ac), cfg))
+        elif mode == "adapt_train":
+            # v9：窗口参数护栏（window_days ≤ max_obs_window_days；frac ∈ (0,1]）
+            from src.acrm.types import GuardrailViolation
+            wd = ac.get("window_days")
+            if wd is not None:
+                try:
+                    wd_i = int(wd)
+                    if wd_i > cfg.max_obs_window_days:
+                        violations.append(GuardrailViolation(
+                            rule=RuleType.OBS_WINDOW,
+                            message=(f"Rejected: adapt_train 窗口 {wd_i}d 超过上限 "
+                                     f"{cfg.max_obs_window_days}d。"),
+                            detail={"window_days": wd_i,
+                                    "threshold": cfg.max_obs_window_days}))
+                except (TypeError, ValueError):
+                    violations.append(GuardrailViolation(
+                        rule=RuleType.OBS_WINDOW,
+                        message=f"Rejected: adapt_train 窗口值非法：{wd!r}。",
+                        detail={"window_days": str(wd)}))
+
+            frac = ac.get("window_frac")
+            if frac is not None:
+                try:
+                    f = float(frac)
+                    if not (0.0 < f <= 1.0):
+                        raise ValueError
+                except (TypeError, ValueError):
+                    violations.append(GuardrailViolation(
+                        rule=RuleType.OBS_WINDOW,
+                        message=(f"Rejected: adapt_train window_frac 非法：{frac!r}"
+                                 "（需 0<f≤1）。"),
+                        detail={"window_frac": str(frac)}))
         elif mode not in ("reweight", "calibrate", "adapt_train"):
-            from src.acrm.types import GuardrailViolation, RuleType
             violations.append(GuardrailViolation(
                 rule=RuleType.FEATURE_PSI,
                 message=f"Rejected: Adapt mode '{mode}' 不在允许列表"

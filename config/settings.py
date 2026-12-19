@@ -168,6 +168,21 @@ ADAPT_TRAIN_ENABLED = _env_flag("ADAPT_TRAIN_ENABLED", "0")
 TEST_EVAL_ONCE = _env_flag("TEST_EVAL_ONCE", "1")
 CALIBRATION_MIN_SAMPLES = int(os.getenv("CALIBRATION_MIN_SAMPLES", "200"))
 
+# ==========================================================================
+# v9：adapt_train 完整实现 + credit 建议器 + 静态基线（TRD_v9 §8）
+# 双门控：v9 行为生效 = V8_ENABLED=1 且 V9_ENABLED=1；ADAPT_TRAIN 另需单点开关。
+# ==========================================================================
+V9_ENABLED = _env_flag("V9_ENABLED", "1")                 # 0 = 全部 v9 行为关闭
+ADAPT_TRAIN_MODE = os.getenv("ADAPT_TRAIN_MODE", "window")  # window|weight
+ADAPT_TRAIN_WINDOW_DAYS = int(os.getenv("ADAPT_TRAIN_WINDOW_DAYS", "365"))
+_AT_FRAC = _env_opt_float("ADAPT_TRAIN_WINDOW_FRAC")
+ADAPT_TRAIN_WINDOW_FRAC = _AT_FRAC                        # None|0<f<=1；days 优先
+ADAPT_TRAIN_MIN_SAMPLES = int(os.getenv("ADAPT_TRAIN_MIN_SAMPLES", "500"))
+ADAPT_TRAIN_HALF_LIFE_DAYS = int(os.getenv("ADAPT_TRAIN_HALF_LIFE_DAYS", "90"))
+CREDIT_ADVICE_ENABLED = _env_flag("CREDIT_ADVICE_ENABLED", "1")
+CREDIT_ADVICE_WINDOW = int(os.getenv("CREDIT_ADVICE_WINDOW", "20"))
+CREDIT_ADVICE_MIN_COUNT = int(os.getenv("CREDIT_ADVICE_MIN_COUNT", "2"))
+
 
 def assert_configured() -> None:
     """启动时校验 API 密钥已配置，避免跑到一半才发现没 key。"""
